@@ -81,9 +81,27 @@ pub fn accepted(axioms: &[String]) -> bool {
 
 pub const AXIOM_REPORT: &str = "NOCOMPILER_AXIOMS ";
 
-/// Ask Lean for the transitive axioms of a fully qualified theorem.
-pub fn axiom_command(theorem: &str) -> String {
-    format!(
+/// Whether `theorem` is a plain dotted Lean identifier safe to interpolate into backtick syntax.
+pub fn is_valid_lean_ident(theorem: &str) -> bool {
+    if theorem.is_empty() || theorem.len() > 512 {
+        return false;
+    }
+    theorem.split('.').all(|seg| {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+    })
+}
+
+/// Ask Lean for the transitive axioms of a validated fully qualified theorem identifier.
+pub fn try_axiom_command(theorem: &str) -> Result<String, String> {
+    if !is_valid_lean_ident(theorem) {
+        return Err(format!("invalid Lean theorem identifier: {theorem:?}"));
+    }
+    Ok(format!(
         r#"
 run_cmd do
   let name := `{theorem}
@@ -94,7 +112,12 @@ run_cmd do
     ("axioms", Lean.toJson (axioms.map Lean.Name.toString))]
   IO.println ("{AXIOM_REPORT}" ++ report.compress)
 "#
-    )
+    ))
+}
+
+/// Ask Lean for the transitive axioms of a fully qualified theorem.
+pub fn axiom_command(theorem: &str) -> String {
+    try_axiom_command(theorem).unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Read exactly one report for the requested theorem.
@@ -274,5 +297,26 @@ mod tests {
     fn kernel_only_flag_is_taken() {
         let args = take_kernel_only_flag(vec!["prove".to_string(), "x".into()]);
         assert_eq!(args, ["prove", "x"]);
+    }
+
+    #[test]
+    fn axiom_command_rejects_lean_injection() {
+        assert!(is_valid_lean_ident("M.rel_ok"));
+        assert!(is_valid_lean_ident("Foo.bar_1'"));
+        assert!(try_axiom_command("M.rel_ok").is_ok());
+        for bad in [
+            "",
+            ".Foo",
+            "Foo.",
+            "Foo..Bar",
+            "Foo\n#eval IO.println \"pwn\"",
+            "Foo; bar",
+            "Foo bar",
+            "Foo`",
+            "123.Bad",
+        ] {
+            assert!(!is_valid_lean_ident(bad), "should reject {bad:?}");
+            assert!(try_axiom_command(bad).is_err(), "should error on {bad:?}");
+        }
     }
 }
