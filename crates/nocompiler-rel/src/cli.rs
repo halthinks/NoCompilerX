@@ -745,7 +745,9 @@ impl ProveArgs {
         o.lemmas = self.lemmas;
         o.goal_secs = self.goal_secs;
         o.goal_rounds = self.goal_rounds;
-        o.kernel = self.kernel;
+        let require_kernel =
+            effective_kernel_mode(self.kernel, nocompiler_proof::axioms::kernel_only());
+        o.kernel = require_kernel;
         o.require_typed = self.require_typed;
         o.no_dag = self.no_dag || self.sides;
         o.dag = self.dag;
@@ -846,7 +848,7 @@ impl ProveArgs {
                 (report, code)
             }
         };
-        let (status, code) = prove_result(&report, code, self.prove, self.kernel);
+        let (status, code) = prove_result(&report, code, self.prove, require_kernel);
         if status == "proof-mode-mismatch" {
             report.insert("requested_mode".into(), json!("kernel"));
         }
@@ -915,6 +917,10 @@ fn validate_prove_inputs(o: &prove::Opts, target: Target) -> Result<(), String> 
     Ok(())
 }
 
+fn effective_kernel_mode(flag_kernel: bool, env_kernel_only: bool) -> bool {
+    flag_kernel || env_kernel_only
+}
+
 fn prove_result(
     report: &Map<String, Value>,
     code: u8,
@@ -979,6 +985,13 @@ mod tests {
         report.insert("mode".into(), json!("native"));
         assert_eq!(
             prove_result(&report, 0, true, true),
+            ("proof-mode-mismatch", 1)
+        );
+        assert!(effective_kernel_mode(false, true));
+        assert!(effective_kernel_mode(true, false));
+        assert!(!effective_kernel_mode(false, false));
+        assert_eq!(
+            prove_result(&report, 0, true, effective_kernel_mode(false, true)),
             ("proof-mode-mismatch", 1)
         );
         report.insert("mode".into(), json!("kernel"));
