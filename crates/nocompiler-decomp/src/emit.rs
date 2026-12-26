@@ -2010,7 +2010,7 @@ impl Emitter<'_> {
         let Some(line) = line.strip_suffix(';') else {
             self.unmodelled = before;
             return None;
-        }
+        };
         let Some((name, value)) = line.split_once(" = ") else {
             self.unmodelled = before;
             return None;
