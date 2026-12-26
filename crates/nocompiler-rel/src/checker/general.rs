@@ -490,7 +490,7 @@ theorem uni_ok : cert.uniOkWith fnL fnR = true := (and5 all_ok).2.2.2.2
           ((fnL.sig.spec T).Done a (s.setPc eR)) (s.setPc eR) ∧
         (∃ sL sR, Run codeL DL s sL ∧ Run codeR DR (s.setPc eR) sR) ∧
         (∀ sL, Run codeL DL s sL → (fnL.sig.spec T).Done a s sL) ∧
-        (∀ sR, Run codeR DR (s.setPc eR) sR → (fnL.sig.spec T).Done a (s.setPc eR) sR) ∧
+        (∀ sR, Run codeR DR (s.setPc eR) sR → (fnR.sig.spec T).Done a (s.setPc eR) sR) ∧
         (∀ sL sR, Run codeL DL s sL → Run codeR DR (s.setPc eR) sR →
           (replacementObs fnL.sig).Eq s sL sR) := by
       have heR := replacementEntry (eR := eR) replacement_domain heL
@@ -841,7 +841,7 @@ pub(crate) fn general(
                     Some(&r.labels),
                 )
                 .ok()
-                .map(&with_ez)
+                .map(with_ez)
             })
             .collect();
         res.insert("candidates".into(), json!(cands.len()));
