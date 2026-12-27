@@ -3,6 +3,19 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+const TRUE_BIN: &str = if cfg!(target_os = "macos") {
+    "/usr/bin/true"
+} else {
+    "/bin/true"
+};
+
+// macOS `/usr/bin/true` has only a single function, so `--limit=1` is not a truncation.
+const MULTI_FUNC_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/echo"
+} else {
+    "/bin/true"
+};
+
 #[test]
 fn analyze_help_lists_toolkit_commands() {
     let help = Command::new(env!("CARGO_BIN_EXE_nocompiler"))
@@ -63,7 +76,7 @@ fn top_level_help_contains_only_top_level_commands() {
 
 #[test]
 fn analysis_commands_require_the_namespace() {
-    let bin = "/bin/true";
+    let bin = TRUE_BIN;
     assert_eq!(run(&["info", bin, "--json"]).status.code(), Some(2));
     assert_eq!(run(&["project", "list"]).status.code(), Some(2));
     let output = run(&["analyze", "info", bin, "--json"]);
@@ -74,7 +87,7 @@ fn analysis_commands_require_the_namespace() {
 #[test]
 fn repl_parses_analysis_commands_without_repeating_the_namespace() {
     let mut repl = Command::new(env!("CARGO_BIN_EXE_nocompiler"))
-        .args(["analyze", "repl", "/bin/true"])
+        .args(["analyze", "repl", TRUE_BIN])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -107,7 +120,7 @@ fn batch_serializes_nested_text_results_and_errors() {
     let output = run(&[
         "analyze",
         "batch",
-        "/bin/true",
+        TRUE_BIN,
         "--command",
         "info",
         "--command",
@@ -132,7 +145,7 @@ fn batch_serializes_nested_text_results_and_errors() {
     let output = run(&[
         "analyze",
         "batch",
-        "/bin/true",
+        TRUE_BIN,
         "--command",
         "repl",
         "--command",
@@ -152,7 +165,7 @@ fn batch_options_are_defaults_and_entry_options_override_them() {
     let output = run(&[
         "analyze",
         "batch",
-        "/bin/true",
+        TRUE_BIN,
         "--limit",
         "0",
         "--command",
@@ -181,7 +194,7 @@ fn listing_budgets_validate_and_report_only_real_truncation() {
         ("disasm", "--budget=inf"),
         ("decompile", "--budget=1e100"),
     ] {
-        let output = run(&["analyze", command, "/bin/true", "all", invalid]);
+        let output = run(&["analyze", command, MULTI_FUNC_BIN, "all", invalid]);
         assert_eq!(output.status.code(), Some(2), "{command} {invalid}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("nonnegative duration"));
     }
@@ -190,7 +203,7 @@ fn listing_budgets_validate_and_report_only_real_truncation() {
             ("--budget=0", 0, "out of time"),
             ("--limit=1", 1, "out of items"),
         ] {
-            let args = ["analyze", command, "/bin/true", "all", option];
+            let args = ["analyze", command, MULTI_FUNC_BIN, "all", option];
             let text = run(&args);
             assert!(text.status.success());
             assert!(String::from_utf8_lossy(&text.stderr).contains(reason));
@@ -207,7 +220,7 @@ fn listing_budgets_validate_and_report_only_real_truncation() {
         let complete = run(&[
             "analyze",
             command,
-            "/bin/true",
+            MULTI_FUNC_BIN,
             "all",
             "--json",
             "--limit=1000",
@@ -223,7 +236,10 @@ fn generated_bash_completes_analysis_namespace_and_options() {
         .args([
             "-c",
             r#"
-            source <("$1" completions bash)
+            tmp=$(mktemp)
+            trap 'rm -f "$tmp"' EXIT
+            "$1" completions bash > "$tmp"
+            source "$tmp"
             COMP_WORDS=(nocompiler dec)
             COMP_CWORD=1
             _nocompiler
@@ -232,13 +248,14 @@ fn generated_bash_completes_analysis_namespace_and_options() {
             COMP_CWORD=2
             _nocompiler
             [[ "${COMPREPLY[*]}" == decompile ]] || exit 1
-            COMP_WORDS=(nocompiler analyze disasm /bin/true all --bud)
+            COMP_WORDS=(nocompiler analyze disasm "$2" all --bud)
             COMP_CWORD=5
             _nocompiler
             [[ "${COMPREPLY[*]}" == --budget ]]
         "#,
             "bash",
             env!("CARGO_BIN_EXE_nocompiler"),
+            TRUE_BIN,
         ])
         .output()
         .unwrap();

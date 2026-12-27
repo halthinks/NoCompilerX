@@ -60,17 +60,57 @@ fn binutils(name: &str) -> String {
 }
 
 /// Parse `objdump -d` output, keeping only fully decoded 4-byte instructions.
+/// Pick the AArch64 objdump oracle and flags that print raw instruction words.
+///
+/// GNU `aarch64-linux-gnu-objdump` uses `--show-raw-insn`; LLVM/Apple `llvm-objdump`
+/// prints raw instruction words by default and rejects `--show-raw-insn`.
+fn objdump_oracle() -> (&'static str, &'static [&'static str], bool) {
+    if Command::new("aarch64-linux-gnu-objdump")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        return (
+            "aarch64-linux-gnu-objdump",
+            &["-d", "--show-raw-insn"],
+            false,
+        );
+    }
+    let llvm_candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["llvm-objdump", "/opt/homebrew/opt/llvm/bin/llvm-objdump"]
+    } else {
+        &["llvm-objdump"]
+    };
+    for tool in llvm_candidates {
+        if Command::new(tool).arg("--version").output().is_ok() {
+            return (tool, &["-d", "--triple=aarch64-none-elf"], true);
+        }
+    }
+    let help = Command::new("objdump").arg("--help").output().ok();
+    let supports_raw_flag = help.as_ref().is_some_and(|o| {
+        String::from_utf8_lossy(&o.stdout).contains("--show-raw-insn")
+            || String::from_utf8_lossy(&o.stderr).contains("--show-raw-insn")
+    });
+    if supports_raw_flag {
+        ("objdump", &["-d", "--show-raw-insn"], false)
+    } else {
+        ("objdump", &["-d", "--triple=aarch64-none-elf"], true)
+    }
+}
+
 fn objdump(path: &Path) -> Vec<Line> {
-    let out = Command::new(binutils("objdump"))
-        .args(["-d", "--show-raw-insn"])
+    let (tool, args, _) = objdump_oracle();
+    let out = Command::new(tool)
+        .args(args)
         .arg(path)
         .output()
         .expect("objdump");
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = Vec::new();
     for l in text.lines() {
-        // "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
-        let Some((left, rest)) = l.split_once(":\t") else {
+        // GNU:  "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
+        // LLVM: "       0: d5300000     \tmrs\tx0, S2_0_C0_C0_0"
+        let Some((left, rest)) = l.split_once(":\t").or_else(|| l.split_once(": ")) else {
             continue;
         };
         let Ok(addr) = u64::from_str_radix(left.trim(), 16) else {
@@ -89,8 +129,9 @@ fn objdump(path: &Path) -> Vec<Line> {
             // No text at all: objdump could not decode it either.
             continue;
         };
-        // Drop the symbolic suffix and objdump's alias comments.
+        // Drop the symbolic suffix and objdump's alias/value comments.
         let body = body.split("//").next().unwrap_or(body);
+        let body = body.split(" ;").next().unwrap_or(body);
         let body = match body.find(" <") {
             Some(i) => &body[..i],
             None => body,
@@ -277,8 +318,14 @@ fn aarch64_matches_objdump_on_every_fixture() {
             *by_kind.entry(kind).or_default() += 1;
         }
         let summary: Vec<String> = by_kind.iter().map(|(k, n)| format!("{k} x{n}")).collect();
+        let (tool, _, is_llvm) = objdump_oracle();
+        let note = if is_llvm {
+            format!(" (oracle: {tool}; canonical reference is GNU aarch64-linux-gnu-objdump)")
+        } else {
+            String::new()
+        };
         panic!(
-            "{} of {} instructions decode differently from objdump\nby mnemonic: {}\nfirst 20:\n{}",
+            "{} of {} instructions decode differently from objdump{note}\nby mnemonic: {}\nfirst 20:\n{}",
             named.len(),
             all.total(),
             summary.join(", "),
@@ -447,22 +494,33 @@ fn sysreg_names_match_binutils() {
     let lines = objdump(&obj);
     assert_eq!(lines.len(), encodings.len(), "objdump lost instructions");
 
+    let (tool, _, is_llvm) = objdump_oracle();
     let mut wrong = Vec::new();
     for (line, enc) in lines.iter().zip(&encodings) {
         let theirs = line.text.rsplit("x0, ").next().unwrap_or("").trim();
         let ours = aarch64::sysreg_name(*enc);
         // A name binutils does not have prints as the generic spelling, which
-        // is what it prints too.
-        if ours != theirs {
+        // is what it prints too. LLVM prints system registers in uppercase.
+        let matches = if is_llvm {
+            ours == theirs.to_ascii_lowercase()
+        } else {
+            ours == theirs
+        };
+        if !matches {
             wrong.push(format!("{enc:#06x}: objdump {theirs:?} != ours {ours:?}"));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         wrong.is_empty(),
-        "{} of {} system register names disagree\nfirst 20:\n{}",
+        "{} of {} system register names disagree{}\nfirst 20:\n{}",
         wrong.len(),
         encodings.len(),
+        if is_llvm {
+            format!(" (oracle: {tool}; canonical reference is GNU aarch64-linux-gnu-objdump)")
+        } else {
+            String::new()
+        },
         wrong
             .iter()
             .take(20)

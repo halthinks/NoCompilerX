@@ -57,6 +57,13 @@ const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 const S_ZEROFILL: u32 = 0x1;
 
+// Relocation flags and types (`<mach-o/reloc.h>`, `arm64/reloc.h`, `x86_64/reloc.h`).
+const N_ABS: u8 = 0x2;
+const R_SCATTERED: u32 = 0x8000_0000;
+const ARM64_RELOC_BRANCH26: u8 = 2;
+const ARM64_RELOC_ADDEND: u8 = 10;
+const X86_64_RELOC_BRANCH: u8 = 2;
+
 /// True when the buffer starts with any Mach-O magic, thin or fat.
 pub fn is_macho(data: &[u8]) -> bool {
     if data.len() < 4 {
@@ -183,14 +190,16 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
 
     let mut memory = MemoryMap::new();
     let mut sections: Vec<Section> = Vec::new();
+    let mut section_relocs: Vec<(u32, u32)> = Vec::new();
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut imports: Vec<Import> = Vec::new();
     let mut exports: Vec<Export> = Vec::new();
     let mut hints: Vec<FunctionHint> = Vec::new();
     let mut dylibs: Vec<String> = Vec::new();
-    let mut entry: Option<Addr> = None;
+    let mut main_entryoff: Option<u64> = None;
     let mut text_start: Option<Addr> = None;
+    let mut text_seg_start: Option<Addr> = None;
     let mut function_starts: Option<(u64, u64)> = None;
     let mut symtab: Option<(u32, u32, u32, u32)> = None;
     // An object file lays every section at address zero, as ELF and COFF do.
@@ -265,8 +274,8 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                     let size = sec.uword("size", seg_wide)?;
                     let offset = sec.u32("offset")? as u64;
                     let align = sec.u32("align")?;
-                    let _reloff = sec.u32("reloff")?;
-                    let _nreloc = sec.u32("nreloc")?;
+                    let reloff = sec.u32("reloff")?;
+                    let nreloc = sec.u32("nreloc")?;
                     let sflags = sec.u32("flags")?;
 
                     let exec = sflags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0;
@@ -341,6 +350,10 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                         write: !relocatable && prot(initprot).write,
                         kind: sflags,
                     });
+                    section_relocs.push((reloff, nreloc));
+                }
+                if name == "__TEXT" && text_seg_start.is_none() {
+                    text_seg_start = Some(Addr(vmaddr));
                 }
                 if name == "__TEXT" && text_start.is_none() {
                     text_start = Some(Addr(vmaddr));
@@ -364,12 +377,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
             LC_MAIN => {
                 let mut s = body;
                 s.skip("cmd and cmdsize", 8)?;
-                let entryoff = s.u64("entryoff")?;
-                // LC_MAIN's offset is from the start of the file, which for a
-                // loaded image is the start of __TEXT.
-                entry = text_start
-                    .or(Some(Addr::ZERO))
-                    .and_then(|t| t.checked_add(entryoff));
+                main_entryoff = Some(s.u64("entryoff")?);
             }
             LC_LOAD_DYLIB | LC_ID_DYLIB => {
                 let mut s = body;
@@ -403,6 +411,11 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
     if !dylibs.is_empty() {
         metadata.insert("macho.dylibs".into(), dylibs.join(", "));
     }
+
+    // LC_MAIN's offset and LC_FUNCTION_STARTS deltas are relative to the
+    // `__TEXT` segment vmaddr (file offset 0), not the `__TEXT,__text` section.
+    let seg_base = text_seg_start.or(text_start);
+    let entry = main_entryoff.and_then(|off| seg_base.or(Some(Addr::ZERO))?.checked_add(off));
 
     let mut obj = Object {
         debug: None,
@@ -441,8 +454,19 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
             caps,
         );
     }
+    if relocatable {
+        apply_code_relocations(
+            &r,
+            base,
+            wide,
+            symtab.map(|(symoff, nsyms, _, _)| (symoff, nsyms)),
+            &section_relocs,
+            &mut obj,
+            caps,
+        );
+    }
     if let Some((off, size)) = function_starts {
-        read_function_starts(&r, base, off, size, text_start, &mut hints, &mut obj, caps);
+        read_function_starts(&r, base, off, size, seg_base, &mut hints, &mut obj, caps);
     }
 
     obj.symbols = symbols;
@@ -647,5 +671,213 @@ fn read_function_starts(
                 provenance: Provenance::new(Evidence::MachFunctionStarts),
             });
         }
+    }
+}
+
+/// Read the resolved virtual address of raw `nlist` entry `sym_idx`.
+///
+/// Mach-O relocations index the raw symbol table including `N_STAB` and
+/// unnamed entries, so this cannot reuse the filtered `obj.symbols` slice.
+fn nlist_addr(
+    r: &Reader<'_>,
+    base: u64,
+    wide: bool,
+    symtab: Option<(u32, u32)>,
+    sym_idx: u32,
+    sections: &[Section],
+) -> Option<u64> {
+    let (symoff, nsyms) = symtab?;
+    if sym_idx >= nsyms {
+        return None;
+    }
+    let step = if wide { 16u64 } else { 12u64 };
+    let off = base
+        .checked_add(symoff as u64)?
+        .checked_add((sym_idx as u64).checked_mul(step)?)?;
+    let mut s = r.slice_at("nlist", off, step).ok()?;
+    let _strx = s.u32("n_strx").ok()?;
+    let ntype = s.u8("n_type").ok()?;
+    let nsect = s.u8("n_sect").ok()?;
+    let _desc = s.u16("n_desc").ok()?;
+    let value = s.uword("n_value", wide).ok()?;
+    if ntype & N_STAB != 0 {
+        return None;
+    }
+    match ntype & N_TYPE {
+        N_SECT => nsect
+            .checked_sub(1)
+            .and_then(|idx| sections.get(idx as usize))
+            .map(|sec| sec.range.start().get().wrapping_add(value)),
+        N_ABS => Some(value),
+        _ => None,
+    }
+}
+
+/// Apply direct branch relocations in an `MH_OBJECT` so intra-object calls
+/// target the defined symbol instead of pointing back at themselves.
+///
+/// Undefined symbols (`N_UNDF`) are left untouched and counted in metadata
+/// rather than given guessed addresses.
+fn apply_code_relocations(
+    r: &Reader<'_>,
+    base: u64,
+    wide: bool,
+    symtab: Option<(u32, u32)>,
+    section_relocs: &[(u32, u32)],
+    obj: &mut Object,
+    caps: &Caps,
+) {
+    let mut applied: u64 = 0;
+    let mut unresolved: u64 = 0;
+    let mut unhandled: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut seen: u64 = 0;
+    let mut patches: Vec<(Addr, Vec<u8>)> = Vec::new();
+    let sections_snap = obj.sections.clone();
+
+    for (sec, &(reloff, nreloc)) in sections_snap.iter().zip(section_relocs.iter()) {
+        if nreloc == 0 || !sec.exec || sec.range.is_empty() {
+            continue;
+        }
+        let budget = caps.relocations.saturating_sub(seen);
+        let count = (nreloc as u64).min(budget);
+        if (nreloc as u64) > count {
+            obj.warnings.push(format!(
+                "{} declares {nreloc} relocations exceeding the cap; the rest are ignored",
+                sec.name
+            ));
+        }
+        let Some(table_base) = base.checked_add(reloff as u64) else {
+            break;
+        };
+        let mut pending_addend: Option<i64> = None;
+
+        for i in 0..count {
+            seen += 1;
+            let Some(off) = table_base.checked_add(i * 8) else {
+                break;
+            };
+            let Ok(mut e) = r.slice_at("relocation_info", off, 8) else {
+                break;
+            };
+            let (Ok(raw_addr), Ok(info)) = (e.u32("r_address"), e.u32("r_info")) else {
+                break;
+            };
+            // Legacy 32-bit scattered relocation entries pack flags in r_address.
+            if raw_addr & R_SCATTERED != 0 {
+                pending_addend = None;
+                continue;
+            }
+            let (r_symbolnum, r_pcrel, r_length, r_extern, r_type) = match r.endian() {
+                Endian::Little => (
+                    info & 0x00ff_ffff,
+                    (info >> 24) & 1 != 0,
+                    ((info >> 25) & 3) as u8,
+                    (info >> 27) & 1 != 0,
+                    ((info >> 28) & 0xf) as u8,
+                ),
+                Endian::Big => (
+                    (info >> 8) & 0x00ff_ffff,
+                    (info >> 7) & 1 != 0,
+                    ((info >> 5) & 3) as u8,
+                    (info >> 4) & 1 != 0,
+                    (info & 0xf) as u8,
+                ),
+            };
+            if obj.arch == Arch::AArch64 && r_type == ARM64_RELOC_ADDEND {
+                // 24-bit signed addend applied to the immediately following relocation.
+                let signed = (((r_symbolnum << 8) as i32) >> 8) as i64;
+                pending_addend = Some(signed);
+                continue;
+            }
+            let addend = pending_addend.take().unwrap_or(0);
+
+            let rel_off = raw_addr as u64;
+            if rel_off.saturating_add(4) > sec.range.len() {
+                unresolved += 1;
+                continue;
+            }
+            let Some(place) = sec.range.start().get().checked_add(rel_off) else {
+                unresolved += 1;
+                continue;
+            };
+            let Some(bytes) = obj.memory.slice(Addr(place), 4) else {
+                unresolved += 1;
+                continue;
+            };
+            let Ok(existing) = <[u8; 4]>::try_from(bytes) else {
+                unresolved += 1;
+                continue;
+            };
+
+            match (&obj.arch, r_type) {
+                (Arch::AArch64, ARM64_RELOC_BRANCH26) if r_pcrel && r_length == 2 && r_extern => {
+                    let Some(sym_addr) =
+                        nlist_addr(r, base, wide, symtab, r_symbolnum, &sections_snap)
+                    else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let target = sym_addr.wrapping_add(addend as u64);
+                    let rel = (target as i64).wrapping_sub(place as i64);
+                    if rel & 3 != 0 || !(-(1i64 << 27)..(1i64 << 27)).contains(&rel) {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let word = u32::from_le_bytes(existing);
+                    let imm = ((rel >> 2) as u32) & 0x03ff_ffff;
+                    patches.push((
+                        Addr(place),
+                        ((word & !0x03ff_ffff) | imm).to_le_bytes().to_vec(),
+                    ));
+                    applied += 1;
+                }
+                (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
+                    let Some(sym_addr) =
+                        nlist_addr(r, base, wide, symtab, r_symbolnum, &sections_snap)
+                    else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let implicit = i32::from_le_bytes(existing) as i64;
+                    let target = sym_addr
+                        .wrapping_add(implicit as u64)
+                        .wrapping_add(addend as u64);
+                    let rel = (target as i64).wrapping_sub(place.wrapping_add(4) as i64);
+                    let Ok(disp) = i32::try_from(rel) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    patches.push((Addr(place), disp.to_le_bytes().to_vec()));
+                    applied += 1;
+                }
+                _ => *unhandled.entry(r_type).or_default() += 1,
+            }
+        }
+        if (nreloc as u64) > count {
+            break;
+        }
+    }
+
+    for (at, bytes) in patches {
+        obj.memory.patch(at, &bytes);
+    }
+    if applied > 0 {
+        obj.metadata
+            .insert("macho.relocations.applied".into(), applied.to_string());
+    }
+    if unresolved > 0 {
+        obj.metadata.insert(
+            "macho.relocations.unresolved".into(),
+            unresolved.to_string(),
+        );
+    }
+    if !unhandled.is_empty() {
+        let listed = unhandled
+            .iter()
+            .map(|(kind, n)| format!("type {kind}: {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        obj.metadata
+            .insert("macho.relocations.unhandled".into(), listed);
     }
 }
