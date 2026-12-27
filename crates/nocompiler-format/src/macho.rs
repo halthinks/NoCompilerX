@@ -561,6 +561,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
             strsize,
             relocatable,
             total_sections,
+            seg_base,
             &raw_sections,
             &mut x86_sym_offsets,
             &mut obj,
@@ -668,6 +669,7 @@ fn read_symbols(
     strsize: u32,
     relocatable: bool,
     total_sections: u64,
+    seg_base: Option<Addr>,
     raw_sections: &BTreeMap<u64, SectionSlot>,
     x86_sym_offsets: &mut BTreeMap<u64, Vec<u64>>,
     obj: &mut Object,
@@ -746,13 +748,29 @@ fn read_symbols(
                         (Addr::ZERO, true, false)
                     }
                 }
-            } else if nsect == 0 || (nsect as u64) > total_sections {
+            } else if nsect == 0
+                || (nsect as u64) > total_sections
+                || !raw_sections.contains_key(&(nsect as u64 - 1))
+            {
                 obj.warnings.push(format!(
                     "symbol {clean} value {value:#x} is outside section {nsect}"
                 ));
                 (Addr::ZERO, true, false)
             } else {
-                (Addr(value), false, true)
+                let inside = raw_sections
+                    .get(&(nsect as u64 - 1))
+                    .and_then(|slot| obj.sections.get(slot.obj_idx))
+                    .is_some_and(|sec| {
+                        // Allow the Mach-O header symbol (`__mh_execute_header` etc.)
+                        // which ld64 attaches to section 1 at the `__TEXT` segment base.
+                        sec.range.contains(Addr(value))
+                            || (nsect == 1
+                                && seg_base == Some(Addr(value))
+                                && !sec.range.is_empty()
+                                && value < sec.range.start().get()
+                                && sec.name.starts_with("__TEXT,"))
+                    });
+                (Addr(value), false, inside)
             }
         } else {
             (Addr(value), false, true)
@@ -977,11 +995,12 @@ fn finish_x86_64_step(
     })
 }
 
-fn vex_evex_imm_len(map: u8, op: u8) -> Option<(bool, usize)> {
+fn vex_evex_imm_len(map: u8, op: u8, is_evex: bool) -> Option<(bool, usize)> {
     match map {
         1 => {
             if op == 0x77 {
-                Some((false, 0))
+                // `vzeroupper` / `vzeroall` are VEX-only (invalid under EVEX).
+                (!is_evex).then_some((false, 0))
             } else if matches!(op, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6) {
                 Some((true, 1))
             } else {
@@ -999,33 +1018,62 @@ fn vex_evex_imm_len(map: u8, op: u8) -> Option<(bool, usize)> {
 /// overrides on `call`/`jmp`/`jcc` and distinguishes immediate bytes (such as
 /// `pushq $0x66; callq _target`) from opcode prefixes.
 fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
-    let first = *bytes.first()?;
-    if matches!(first, 0xc4 | 0xc5 | 0x62) {
-        let (p, map) = match first {
-            0xc5 => (2usize, 1u8),
-            0xc4 => (3usize, *bytes.get(1)? & 0x1f),
-            _ => (4usize, *bytes.get(1)? & 0x07),
+    let mut pos = 0usize;
+    let mut opsize = false;
+    let mut addrsize = false;
+    let mut has_f2 = false;
+    let mut has_f3 = false;
+    let mut has_vex_forbidden_prefix = false;
+    while pos < bytes.len() && pos < 15 {
+        match bytes[pos] {
+            0x66 => {
+                opsize = true;
+                has_vex_forbidden_prefix = true;
+            }
+            0x67 => addrsize = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {}
+            0xf0 => has_vex_forbidden_prefix = true,
+            0xf2 => {
+                has_f2 = true;
+                has_vex_forbidden_prefix = true;
+            }
+            0xf3 => {
+                has_f3 = true;
+                has_vex_forbidden_prefix = true;
+            }
+            _ => break,
+        }
+        pos += 1;
+    }
+    if let Some(&first) = bytes.get(pos)
+        && matches!(first, 0xc4 | 0xc5 | 0x62)
+    {
+        if has_vex_forbidden_prefix {
+            return None;
+        }
+        let (p, map, is_evex) = match first {
+            0xc5 => (pos.checked_add(2)?, 1u8, false),
+            0xc4 => (
+                pos.checked_add(3)?,
+                *bytes.get(pos.checked_add(1)?)? & 0x1f,
+                false,
+            ),
+            _ => {
+                let p0 = *bytes.get(pos.checked_add(1)?)?;
+                // AVX-512 EVEX maps 1..=3 require P0[3] == 0.
+                if (p0 & 0x08) != 0 {
+                    return None;
+                }
+                (pos.checked_add(4)?, p0 & 0x07, true)
+            }
         };
         let op = *bytes.get(p)?;
-        let (has_modrm, imm) = vex_evex_imm_len(map, op)?;
-        let mut cur = p + 1;
+        let (has_modrm, imm) = vex_evex_imm_len(map, op, is_evex)?;
+        let mut cur = p.checked_add(1)?;
         if has_modrm {
             cur = skip_x86_64_modrm(bytes, cur)?.0;
         }
         return finish_x86_64_step(bytes, cur.checked_add(imm)?, None);
-    }
-
-    let mut pos = 0usize;
-    let mut opsize = false;
-    let mut addrsize = false;
-    while pos < bytes.len() && pos < 15 {
-        match bytes[pos] {
-            0x66 => opsize = true,
-            0x67 => addrsize = true,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3 => {}
-            _ => break,
-        }
-        pos += 1;
     }
     let mut rex_w = false;
     if let Some(&b) = bytes.get(pos)
@@ -1072,6 +1120,13 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
             0x0f | 0x70..=0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4..=0xc6 => {
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
                 finish_x86_64_step(bytes, end.checked_add(1)?, None)
+            }
+            0x78 if (opsize || has_f2)
+                && !has_f3
+                && bytes.get(pos).is_some_and(|&modrm| (modrm >> 6) == 3) =>
+            {
+                let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                finish_x86_64_step(bytes, end.checked_add(2)?, None)
             }
             _ => {
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
@@ -1131,7 +1186,6 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
         | 0xc9
         | 0xcb
         | 0xcc
-        | 0xce
         | 0xcf
         | 0xd7
         | 0xec..=0xef
@@ -1199,22 +1253,6 @@ fn validate_x86_64_branch_rel32(
             results.push(false);
             continue;
         };
-        let prev_sym_idx = sym_idx;
-        while start_offsets
-            .get(sym_idx + 1)
-            .is_some_and(|&s| s <= rel_off_u64)
-        {
-            sym_idx += 1;
-        }
-        let seg_start = start_offsets
-            .get(sym_idx)
-            .and_then(|&s| usize::try_from(s).ok())
-            .unwrap_or(0);
-        if sym_idx != prev_sym_idx && seg_start >= cursor {
-            cursor = seg_start;
-            broken = false;
-            last_insn = None;
-        }
         if let Some((ins_start, ins_end, branch_off)) = last_insn
             && ins_start <= rel_off
             && rel_off < ins_end
@@ -1222,15 +1260,39 @@ fn validate_x86_64_branch_rel32(
             results.push(branch_off == Some(rel_off - ins_start));
             continue;
         }
-        if broken || cursor > rel_off {
+        if cursor > rel_off {
             results.push(false);
             continue;
         }
         let mut ok = false;
-        while cursor <= rel_off {
+        loop {
+            if broken {
+                // Only restart at a symbol offset strictly past the broken cursor,
+                // never into the middle of a live decoded instruction.
+                while start_offsets
+                    .get(sym_idx)
+                    .is_some_and(|&s| s <= cursor as u64)
+                {
+                    sym_idx += 1;
+                }
+                if let Some(&next_start_u64) = start_offsets.get(sym_idx)
+                    && next_start_u64 <= rel_off_u64
+                    && let Ok(next_start) = usize::try_from(next_start_u64)
+                {
+                    cursor = next_start;
+                    sym_idx += 1;
+                    broken = false;
+                    last_insn = None;
+                } else {
+                    break;
+                }
+            }
+            if cursor > rel_off {
+                break;
+            }
             let Some(step) = decode_x86_64_step(&sec_bytes[cursor..]) else {
                 broken = true;
-                break;
+                continue;
             };
             let ins_start = cursor;
             let ins_end = cursor + step.len;
@@ -1244,6 +1306,14 @@ fn validate_x86_64_branch_rel32(
         results.push(ok);
     }
     results
+}
+
+struct PendingArm64Branch {
+    rel_off: u64,
+    place: u64,
+    word: u32,
+    r_symbolnum: u32,
+    addend: i64,
 }
 
 struct PendingX86Branch {
@@ -1320,7 +1390,7 @@ fn apply_code_relocations(
             (sec_start < sec_end).then_some((sec_start, sec_end, idx))
         })
         .collect();
-    data_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    data_ranges.sort_unstable_by_key(|&(start, end, idx)| (start, end, idx));
     let mut data_prefix_max: Vec<(u64, usize)> = Vec::with_capacity(data_ranges.len());
     for &(_, sec_end, idx) in &data_ranges {
         let best = match data_prefix_max.last().copied() {
@@ -1498,6 +1568,7 @@ fn apply_code_relocations(
             }
         }
         let mut pending_addend: Option<(u32, i64)> = None;
+        let mut pending_arm64_branches: Vec<PendingArm64Branch> = Vec::new();
         let mut pending_x86_branches: Vec<PendingX86Branch> = Vec::new();
 
         for i in 0..count {
@@ -1597,33 +1668,13 @@ fn apply_code_relocations(
                         unresolved += 1;
                         continue;
                     }
-                    let Some(sym_addr) = nlist_addr(
-                        r,
-                        base,
-                        wide,
-                        symtab_pair,
+                    pending_arm64_branches.push(PendingArm64Branch {
+                        rel_off,
+                        place,
+                        word,
                         r_symbolnum,
-                        &sections_snap,
-                        raw_sections,
-                    ) else {
-                        unresolved += 1;
-                        continue;
-                    };
-                    let target = (sym_addr as i128) + (addend as i128);
-                    if !(0..=u64::MAX as i128).contains(&target) {
-                        unresolved += 1;
-                        continue;
-                    }
-                    let rel = target - (place as i128);
-                    if rel & 3 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&rel) {
-                        unresolved += 1;
-                        continue;
-                    }
-                    let imm = ((rel >> 2) as u32) & 0x03ff_ffff;
-                    patches.push((
-                        Addr(place),
-                        ((word & !0x03ff_ffff) | imm).to_le_bytes().to_vec(),
-                    ));
+                        addend,
+                    });
                 }
                 (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
                     pending_x86_branches.push(PendingX86Branch {
@@ -1639,25 +1690,24 @@ fn apply_code_relocations(
         if pending_addend.is_some() {
             unresolved += 1;
         }
-        if !pending_x86_branches.is_empty() {
-            let Some(sec_bytes) = obj.memory.slice(sec.range.start(), sec.range.len()) else {
-                unresolved += pending_x86_branches.len() as u64;
-                continue;
-            };
-            pending_x86_branches.sort_unstable_by_key(|b| b.rel_off);
-            let mut starts: Vec<u64> =
-                Vec::with_capacity(1 + x86_sym_offsets.get(&slot_key).map_or(0, Vec::len));
-            starts.push(0);
-            if let Some(offs) = x86_sym_offsets.get(&slot_key) {
-                starts.extend(offs.iter().copied());
-            }
-            starts.sort_unstable();
-            starts.dedup();
-            let rel_offs: Vec<u64> = pending_x86_branches.iter().map(|b| b.rel_off).collect();
-            let valid = validate_x86_64_branch_rel32(sec_bytes, &starts, &rel_offs);
-            for (branch, is_valid) in pending_x86_branches.into_iter().zip(valid) {
-                if !is_valid {
-                    unresolved += 1;
+        if !pending_arm64_branches.is_empty() {
+            pending_arm64_branches.sort_unstable_by_key(|b| b.rel_off);
+            let mut iter = pending_arm64_branches.into_iter().peekable();
+            while let Some(branch) = iter.next() {
+                let mut dup_count = 1u64;
+                while iter
+                    .peek()
+                    .is_some_and(|next| next.rel_off == branch.rel_off)
+                {
+                    iter.next();
+                    dup_count += 1;
+                }
+                if dup_count > 1 {
+                    obj.warnings.push(format!(
+                        "{} has {dup_count} duplicate branch relocations at offset {:#x}; ignored",
+                        sec.name, branch.rel_off
+                    ));
+                    unresolved += dup_count;
                     continue;
                 }
                 let Some(sym_addr) = nlist_addr(
@@ -1672,18 +1722,92 @@ fn apply_code_relocations(
                     unresolved += 1;
                     continue;
                 };
-                let implicit = i32::from_le_bytes(branch.existing) as i128;
-                let target = (sym_addr as i128) + implicit;
+                let target = (sym_addr as i128) + (branch.addend as i128);
                 if !(0..=u64::MAX as i128).contains(&target) {
                     unresolved += 1;
                     continue;
                 }
-                let rel = target - ((branch.place as i128) + 4);
-                let Ok(disp) = i32::try_from(rel) else {
+                let rel = target - (branch.place as i128);
+                if rel & 3 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&rel) {
                     unresolved += 1;
                     continue;
-                };
-                patches.push((Addr(branch.place), disp.to_le_bytes().to_vec()));
+                }
+                let imm = ((rel >> 2) as u32) & 0x03ff_ffff;
+                patches.push((
+                    Addr(branch.place),
+                    ((branch.word & !0x03ff_ffff) | imm).to_le_bytes().to_vec(),
+                ));
+            }
+        }
+        if !pending_x86_branches.is_empty() {
+            let Some(sec_bytes) = obj.memory.slice(sec.range.start(), sec.range.len()) else {
+                unresolved += pending_x86_branches.len() as u64;
+                continue;
+            };
+            pending_x86_branches.sort_unstable_by_key(|b| b.rel_off);
+            let mut unique_branches: Vec<PendingX86Branch> =
+                Vec::with_capacity(pending_x86_branches.len());
+            let mut iter = pending_x86_branches.into_iter().peekable();
+            while let Some(branch) = iter.next() {
+                let mut dup_count = 1u64;
+                while iter
+                    .peek()
+                    .is_some_and(|next| next.rel_off == branch.rel_off)
+                {
+                    iter.next();
+                    dup_count += 1;
+                }
+                if dup_count > 1 {
+                    obj.warnings.push(format!(
+                        "{} has {dup_count} duplicate branch relocations at offset {:#x}; ignored",
+                        sec.name, branch.rel_off
+                    ));
+                    unresolved += dup_count;
+                    continue;
+                }
+                unique_branches.push(branch);
+            }
+            if !unique_branches.is_empty() {
+                let mut starts: Vec<u64> =
+                    Vec::with_capacity(1 + x86_sym_offsets.get(&slot_key).map_or(0, Vec::len));
+                starts.push(0);
+                if let Some(offs) = x86_sym_offsets.get(&slot_key) {
+                    starts.extend(offs.iter().copied());
+                }
+                starts.sort_unstable();
+                starts.dedup();
+                let rel_offs: Vec<u64> = unique_branches.iter().map(|b| b.rel_off).collect();
+                let valid = validate_x86_64_branch_rel32(sec_bytes, &starts, &rel_offs);
+                for (branch, is_valid) in unique_branches.into_iter().zip(valid) {
+                    if !is_valid {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let Some(sym_addr) = nlist_addr(
+                        r,
+                        base,
+                        wide,
+                        symtab_pair,
+                        branch.r_symbolnum,
+                        &sections_snap,
+                        raw_sections,
+                    ) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let implicit = i32::from_le_bytes(branch.existing) as i128;
+                    let target = (sym_addr as i128) + implicit;
+                    if !(0..=u64::MAX as i128).contains(&target) {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let rel = target - ((branch.place as i128) + 4);
+                    let Ok(disp) = i32::try_from(rel) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    patches.push((Addr(branch.place), disp.to_le_bytes().to_vec()));
+                }
             }
         }
     }
