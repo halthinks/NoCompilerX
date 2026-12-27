@@ -236,7 +236,7 @@ fn generated_bash_completes_analysis_namespace_and_options() {
         .args([
             "-c",
             r#"
-            tmp=$(mktemp)
+            tmp=$(mktemp) || exit 1
             trap 'rm -f "$tmp"' EXIT
             "$1" completions bash > "$tmp"
             source "$tmp"

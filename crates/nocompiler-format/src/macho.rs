@@ -190,7 +190,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
 
     let mut memory = MemoryMap::new();
     let mut sections: Vec<Section> = Vec::new();
-    let mut section_relocs: Vec<(u32, u32)> = Vec::new();
+    let mut raw_sections: Vec<Option<SectionSlot>> = Vec::new();
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut imports: Vec<Import> = Vec::new();
@@ -200,6 +200,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
     let mut main_entryoff: Option<u64> = None;
     let mut text_start: Option<Addr> = None;
     let mut text_seg_start: Option<Addr> = None;
+    let mut text_seg_file_range: Option<(u64, u64)> = None;
     let mut function_starts: Option<(u64, u64)> = None;
     let mut symtab: Option<(u32, u32, u32, u32)> = None;
     // An object file lays every section at address zero, as ELF and COFF do.
@@ -292,10 +293,12 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                         let alignment = 1u64 << align.min(16);
                         let Some(a) = next_free.checked_next_multiple_of(alignment.max(1)) else {
                             warnings.push(format!("section {full} does not fit the address space"));
+                            raw_sections.push(None);
                             continue;
                         };
                         let Some(end) = a.checked_add(size) else {
                             warnings.push(format!("section {full} does not fit the address space"));
+                            raw_sections.push(None);
                             continue;
                         };
                         next_free = end;
@@ -305,6 +308,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                     };
                     let Some(range) = AddrRange::sized(Addr(va), size) else {
                         warnings.push(format!("section {full} does not fit the address space"));
+                        raw_sections.push(None);
                         continue;
                     };
                     let file_size = if zerofill { 0 } else { size };
@@ -341,6 +345,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                     if full == "__TEXT,__text" {
                         text_start = Some(Addr(va));
                     }
+                    let obj_idx = sections.len();
                     sections.push(Section {
                         name: full,
                         range,
@@ -350,10 +355,16 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                         write: !relocatable && prot(initprot).write,
                         kind: sflags,
                     });
-                    section_relocs.push((reloff, nreloc));
+                    raw_sections.push(Some(SectionSlot {
+                        obj_idx,
+                        orig_addr: addr,
+                        reloff,
+                        nreloc,
+                    }));
                 }
                 if name == "__TEXT" && text_seg_start.is_none() {
                     text_seg_start = Some(Addr(vmaddr));
+                    text_seg_file_range = Some((fileoff, filesize));
                 }
                 if name == "__TEXT" && text_start.is_none() {
                     text_start = Some(Addr(vmaddr));
@@ -414,8 +425,30 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
 
     // LC_MAIN's offset and LC_FUNCTION_STARTS deltas are relative to the
     // `__TEXT` segment vmaddr (file offset 0), not the `__TEXT,__text` section.
-    let seg_base = text_seg_start.or(text_start);
-    let entry = main_entryoff.and_then(|off| seg_base.or(Some(Addr::ZERO))?.checked_add(off));
+    let seg_base = text_seg_start;
+    let entry = main_entryoff.and_then(|off| match seg_base {
+        Some(base_addr) => {
+            if let Some((fileoff, filesize)) = text_seg_file_range {
+                let Some(end) = fileoff.checked_add(filesize) else {
+                    warnings.push(format!(
+                        "__TEXT file range {fileoff:#x} + {filesize:#x} overflows for LC_MAIN"
+                    ));
+                    return None;
+                };
+                if off < fileoff || off >= end {
+                    warnings.push(format!(
+                        "LC_MAIN entryoff {off:#x} is outside __TEXT ({fileoff:#x}..{end:#x})"
+                    ));
+                    return None;
+                }
+            }
+            base_addr.checked_add(off)
+        }
+        None => {
+            warnings.push("LC_MAIN with no __TEXT segment to measure from".into());
+            None
+        }
+    });
 
     let mut obj = Object {
         debug: None,
@@ -446,6 +479,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
             stroff,
             strsize,
             relocatable,
+            &raw_sections,
             &mut obj,
             &mut symbols,
             &mut imports,
@@ -460,7 +494,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
             base,
             wide,
             symtab.map(|(symoff, nsyms, _, _)| (symoff, nsyms)),
-            &section_relocs,
+            &raw_sections,
             &mut obj,
             caps,
         );
@@ -496,6 +530,34 @@ fn fixed_name(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
+/// Metadata preserved per raw 1-based Mach-O section slot.
+///
+/// Keeping one entry per header section ensures skipping an overflowing
+/// section never shifts later sections' 1-based `n_sect` indices.
+struct SectionSlot {
+    obj_idx: usize,
+    orig_addr: u64,
+    reloff: u32,
+    nreloc: u32,
+}
+
+/// Map a relocatable `MH_OBJECT` `nlist` `n_value` to its loaded address.
+///
+/// In Mach-O `MH_OBJECT`, `n_value` is a virtual address in the object's
+/// single address space (including the section's header `addr`), not a
+/// section-relative offset.
+fn reloc_section_addr(
+    nsect: u8,
+    value: u64,
+    sections: &[Section],
+    raw_sections: &[Option<SectionSlot>],
+) -> Option<u64> {
+    let slot = raw_sections.get(nsect.checked_sub(1)? as usize)?.as_ref()?;
+    let sec = sections.get(slot.obj_idx)?;
+    let offset = value.checked_sub(slot.orig_addr)?;
+    sec.range.start().get().checked_add(offset)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_symbols(
     r: &Reader<'_>,
@@ -506,6 +568,7 @@ fn read_symbols(
     stroff: u32,
     strsize: u32,
     relocatable: bool,
+    raw_sections: &[Option<SectionSlot>],
     obj: &mut Object,
     symbols: &mut Vec<Symbol>,
     imports: &mut Vec<Import>,
@@ -560,11 +623,9 @@ fn read_symbols(
         let addr = if undefined {
             Addr::ZERO
         } else if relocatable && nsect > 0 {
-            // In an object the value is an offset into its section.
-            match obj.sections.get(nsect as usize - 1) {
-                Some(sec) => Addr(sec.range.start().get().wrapping_add(value)),
-                None => Addr(value),
-            }
+            reloc_section_addr(nsect, value, &obj.sections, raw_sections)
+                .map(Addr)
+                .unwrap_or(Addr::ZERO)
         } else {
             Addr(value)
         };
@@ -685,6 +746,7 @@ fn nlist_addr(
     symtab: Option<(u32, u32)>,
     sym_idx: u32,
     sections: &[Section],
+    raw_sections: &[Option<SectionSlot>],
 ) -> Option<u64> {
     let (symoff, nsyms) = symtab?;
     if sym_idx >= nsyms {
@@ -704,10 +766,7 @@ fn nlist_addr(
         return None;
     }
     match ntype & N_TYPE {
-        N_SECT => nsect
-            .checked_sub(1)
-            .and_then(|idx| sections.get(idx as usize))
-            .map(|sec| sec.range.start().get().wrapping_add(value)),
+        N_SECT => reloc_section_addr(nsect, value, sections, raw_sections),
         N_ABS => Some(value),
         _ => None,
     }
@@ -723,7 +782,7 @@ fn apply_code_relocations(
     base: u64,
     wide: bool,
     symtab: Option<(u32, u32)>,
-    section_relocs: &[(u32, u32)],
+    raw_sections: &[Option<SectionSlot>],
     obj: &mut Object,
     caps: &Caps,
 ) {
@@ -733,37 +792,97 @@ fn apply_code_relocations(
     let mut seen: u64 = 0;
     let mut patches: Vec<(Addr, Vec<u8>)> = Vec::new();
     let sections_snap = obj.sections.clone();
+    let file_end = r.len() as u64;
+    let symoff_abs = symtab
+        .filter(|&(_, nsyms)| nsyms > 0)
+        .and_then(|(symoff, _)| base.checked_add(symoff as u64));
 
-    for (sec, &(reloff, nreloc)) in sections_snap.iter().zip(section_relocs.iter()) {
+    for (slot_idx, slot) in raw_sections.iter().enumerate() {
+        let Some(slot) = slot.as_ref() else {
+            continue;
+        };
+        let Some(sec) = sections_snap.get(slot.obj_idx) else {
+            continue;
+        };
+        let (reloff, nreloc) = (slot.reloff, slot.nreloc);
         if nreloc == 0 || !sec.exec || sec.range.is_empty() {
             continue;
         }
+        let Some(table_base) = base.checked_add(reloff as u64) else {
+            obj.warnings.push(format!(
+                "{} relocation offset {reloff:#x} overflows",
+                sec.name
+            ));
+            continue;
+        };
+        let mut table_end_limit = file_end;
+        if let Some(sym_start) = symoff_abs {
+            if sym_start > table_base {
+                table_end_limit = table_end_limit.min(sym_start);
+            }
+        }
+        for (other_idx, other) in raw_sections.iter().enumerate() {
+            if other_idx == slot_idx {
+                continue;
+            }
+            let Some(other) = other.as_ref() else {
+                continue;
+            };
+            if other.nreloc == 0 {
+                continue;
+            }
+            if let Some(other_base) = base.checked_add(other.reloff as u64) {
+                if other_base > table_base {
+                    table_end_limit = table_end_limit.min(other_base);
+                }
+            }
+        }
+        let avail_entries = table_end_limit.saturating_sub(table_base) / 8;
+        let readable = (nreloc as u64).min(avail_entries);
+        if (nreloc as u64) > avail_entries {
+            obj.warnings.push(format!(
+                "{} declares {nreloc} relocations, but only {avail_entries} fit before the next table or end of file; the rest are ignored",
+                sec.name
+            ));
+        }
         let budget = caps.relocations.saturating_sub(seen);
-        let count = (nreloc as u64).min(budget);
-        if (nreloc as u64) > count {
+        let count = readable.min(budget);
+        if readable > budget {
             obj.warnings.push(format!(
                 "{} declares {nreloc} relocations exceeding the cap; the rest are ignored",
                 sec.name
             ));
+            if budget == 0 {
+                break;
+            }
         }
-        let Some(table_base) = base.checked_add(reloff as u64) else {
-            break;
-        };
-        let mut pending_addend: Option<i64> = None;
+        let mut pending_addend: Option<(u32, i64)> = None;
 
         for i in 0..count {
             seen += 1;
             let Some(off) = table_base.checked_add(i * 8) else {
+                obj.warnings.push(format!(
+                    "{} relocation table offset overflows at entry {i}; the rest are ignored",
+                    sec.name
+                ));
                 break;
             };
             let Ok(mut e) = r.slice_at("relocation_info", off, 8) else {
+                obj.warnings.push(format!(
+                    "{} relocation table is truncated at entry {i}; the rest are ignored",
+                    sec.name
+                ));
                 break;
             };
             let (Ok(raw_addr), Ok(info)) = (e.u32("r_address"), e.u32("r_info")) else {
+                obj.warnings.push(format!(
+                    "{} relocation table is truncated at entry {i}; the rest are ignored",
+                    sec.name
+                ));
                 break;
             };
             // Legacy 32-bit scattered relocation entries pack flags in r_address.
-            if raw_addr & R_SCATTERED != 0 {
+            if !wide && raw_addr & R_SCATTERED != 0 {
                 pending_addend = None;
                 continue;
             }
@@ -784,12 +903,29 @@ fn apply_code_relocations(
                 ),
             };
             if obj.arch == Arch::AArch64 && r_type == ARM64_RELOC_ADDEND {
-                // 24-bit signed addend applied to the immediately following relocation.
-                let signed = (((r_symbolnum << 8) as i32) >> 8) as i64;
-                pending_addend = Some(signed);
+                if let Some((prev_addr, _)) = pending_addend.take() {
+                    if prev_addr != raw_addr {
+                        unresolved += 1;
+                    }
+                }
+                if !r_extern && !r_pcrel && r_length == 2 {
+                    // 24-bit signed addend applied to the immediately following
+                    // relocation at the same r_address.
+                    let signed = (((r_symbolnum << 8) as i32) >> 8) as i64;
+                    pending_addend = Some((raw_addr, signed));
+                } else {
+                    unresolved += 1;
+                }
                 continue;
             }
-            let addend = pending_addend.take().unwrap_or(0);
+            let addend = match pending_addend.take() {
+                Some((addend_addr, value)) if addend_addr == raw_addr => value,
+                Some(_) => {
+                    unresolved += 1;
+                    0
+                }
+                None => 0,
+            };
 
             let rel_off = raw_addr as u64;
             if rel_off.saturating_add(4) > sec.range.len() {
@@ -811,55 +947,84 @@ fn apply_code_relocations(
 
             match (&obj.arch, r_type) {
                 (Arch::AArch64, ARM64_RELOC_BRANCH26) if r_pcrel && r_length == 2 && r_extern => {
-                    let Some(sym_addr) =
-                        nlist_addr(r, base, wide, symtab, r_symbolnum, &sections_snap)
-                    else {
-                        unresolved += 1;
-                        continue;
-                    };
-                    let target = sym_addr.wrapping_add(addend as u64);
-                    let rel = (target as i64).wrapping_sub(place as i64);
-                    if rel & 3 != 0 || !(-(1i64 << 27)..(1i64 << 27)).contains(&rel) {
+                    if rel_off & 3 != 0 {
                         unresolved += 1;
                         continue;
                     }
                     let word = u32::from_le_bytes(existing);
+                    // Only patch unconditional direct `b` / `bl` instructions.
+                    if word & 0x7c00_0000 != 0x1400_0000 {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let Some(sym_addr) = nlist_addr(
+                        r,
+                        base,
+                        wide,
+                        symtab,
+                        r_symbolnum,
+                        &sections_snap,
+                        raw_sections,
+                    ) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let target = (sym_addr as i128) + (addend as i128);
+                    if !(0..=u64::MAX as i128).contains(&target) {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let rel = target - (place as i128);
+                    if rel & 3 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&rel) {
+                        unresolved += 1;
+                        continue;
+                    }
                     let imm = ((rel >> 2) as u32) & 0x03ff_ffff;
                     patches.push((
                         Addr(place),
                         ((word & !0x03ff_ffff) | imm).to_le_bytes().to_vec(),
                     ));
-                    applied += 1;
                 }
                 (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
-                    let Some(sym_addr) =
-                        nlist_addr(r, base, wide, symtab, r_symbolnum, &sections_snap)
-                    else {
+                    let Some(sym_addr) = nlist_addr(
+                        r,
+                        base,
+                        wide,
+                        symtab,
+                        r_symbolnum,
+                        &sections_snap,
+                        raw_sections,
+                    ) else {
                         unresolved += 1;
                         continue;
                     };
-                    let implicit = i32::from_le_bytes(existing) as i64;
-                    let target = sym_addr
-                        .wrapping_add(implicit as u64)
-                        .wrapping_add(addend as u64);
-                    let rel = (target as i64).wrapping_sub(place.wrapping_add(4) as i64);
+                    let implicit = i32::from_le_bytes(existing) as i128;
+                    let target = (sym_addr as i128) + implicit + (addend as i128);
+                    if !(0..=u64::MAX as i128).contains(&target) {
+                        unresolved += 1;
+                        continue;
+                    }
+                    let rel = target - ((place as i128) + 4);
                     let Ok(disp) = i32::try_from(rel) else {
                         unresolved += 1;
                         continue;
                     };
                     patches.push((Addr(place), disp.to_le_bytes().to_vec()));
-                    applied += 1;
                 }
                 _ => *unhandled.entry(r_type).or_default() += 1,
             }
         }
-        if (nreloc as u64) > count {
-            break;
+        if pending_addend.is_some() {
+            unresolved += 1;
         }
     }
 
     for (at, bytes) in patches {
-        obj.memory.patch(at, &bytes);
+        if obj.memory.patch(at, &bytes) {
+            applied += 1;
+        } else {
+            unresolved += 1;
+        }
     }
     if applied > 0 {
         obj.metadata

@@ -458,3 +458,709 @@ fn lc_main_and_function_starts_use_text_segment_vmaddr() {
         h.provenance.best == Evidence::MachFunctionStarts && h.addr == Addr(0x1_0000_0400)
     }));
 }
+
+struct SynthSection<'a> {
+    seg: &'a str,
+    sect: &'a str,
+    addr: u64,
+    size_override: Option<u64>,
+    align: u32,
+    flags: u32,
+    body: &'a [u8],
+    relocs: &'a [(u32, u32, bool, u8, bool, u8)],
+    extra_nreloc: u32,
+    reloff_override: Option<u32>,
+}
+
+struct SynthSym<'a> {
+    name: &'a str,
+    ntype: u8,
+    nsect: u8,
+    nvalue: u64,
+}
+
+fn build_multisection_object(
+    cputype: u32,
+    sections: &[SynthSection<'_>],
+    syms: &[SynthSym<'_>],
+) -> Vec<u8> {
+    let header_size = 32usize;
+    let seg_cmd_size = 72usize + 80usize * sections.len();
+    let sym_cmd_size = 24usize;
+    let sizeofcmds = seg_cmd_size + sym_cmd_size;
+
+    let mut body_off = header_size + sizeofcmds;
+    let mut sec_fileoffs = Vec::with_capacity(sections.len());
+    for s in sections {
+        sec_fileoffs.push(body_off);
+        body_off += s.body.len();
+    }
+    let mut rel_off = body_off;
+    let mut sec_reloffs = Vec::with_capacity(sections.len());
+    for s in sections {
+        if s.relocs.is_empty() {
+            sec_reloffs.push(s.reloff_override.unwrap_or(0));
+        } else {
+            sec_reloffs.push(s.reloff_override.unwrap_or(rel_off as u32));
+            rel_off += s.relocs.len() * 8;
+        }
+    }
+    let symoff = rel_off;
+    let mut strings = vec![0u8];
+    let mut strx = Vec::with_capacity(syms.len());
+    for sym in syms {
+        strx.push(strings.len() as u32);
+        strings.extend_from_slice(sym.name.as_bytes());
+        strings.push(0);
+    }
+    let stroff = symoff + syms.len() * 16;
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+    b.extend_from_slice(&cputype.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+    b.extend_from_slice(&2u32.to_le_bytes()); // ncmds
+    b.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+
+    let total_body: u64 = sections.iter().map(|s| s.body.len() as u64).sum();
+    b.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    b.extend_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+    push_fixed16(&mut b, "");
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&total_body.to_le_bytes());
+    b.extend_from_slice(&((header_size + sizeofcmds) as u64).to_le_bytes());
+    b.extend_from_slice(&total_body.to_le_bytes());
+    b.extend_from_slice(&7u32.to_le_bytes());
+    b.extend_from_slice(&5u32.to_le_bytes());
+    b.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+
+    for (i, s) in sections.iter().enumerate() {
+        let size = s.size_override.unwrap_or(s.body.len() as u64);
+        let nreloc = (s.relocs.len() as u32).saturating_add(s.extra_nreloc);
+        push_fixed16(&mut b, s.sect);
+        push_fixed16(&mut b, s.seg);
+        b.extend_from_slice(&s.addr.to_le_bytes());
+        b.extend_from_slice(&size.to_le_bytes());
+        b.extend_from_slice(&(sec_fileoffs[i] as u32).to_le_bytes());
+        b.extend_from_slice(&s.align.to_le_bytes());
+        b.extend_from_slice(&sec_reloffs[i].to_le_bytes());
+        b.extend_from_slice(&nreloc.to_le_bytes());
+        b.extend_from_slice(&s.flags.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    b.extend_from_slice(&0x02u32.to_le_bytes()); // LC_SYMTAB
+    b.extend_from_slice(&(sym_cmd_size as u32).to_le_bytes());
+    b.extend_from_slice(&(symoff as u32).to_le_bytes());
+    b.extend_from_slice(&(syms.len() as u32).to_le_bytes());
+    b.extend_from_slice(&(stroff as u32).to_le_bytes());
+    b.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+
+    for s in sections {
+        b.extend_from_slice(s.body);
+    }
+    for s in sections {
+        for &(addr, sym, pcrel, len, ext, kind) in s.relocs {
+            push_reloc(&mut b, addr, sym, pcrel, len, ext, kind);
+        }
+    }
+    for (i, sym) in syms.iter().enumerate() {
+        push_nlist64(&mut b, strx[i], sym.ntype, sym.nsect, sym.nvalue);
+    }
+    b.extend_from_slice(&strings);
+    b
+}
+
+fn b_or_bl_target(obj: &nocompiler_format::Object, addr: u64) -> u64 {
+    let bytes = obj.memory.slice(Addr(addr), 4).expect("instruction bytes");
+    let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    assert_eq!(
+        word & 0x7c00_0000,
+        0x1400_0000,
+        "expected B/BL at {addr:#x}"
+    );
+    let imm26 = ((word & 0x03ff_ffff) << 6) as i32 >> 6;
+    ((addr as i128) + (imm26 as i128) * 4) as u64
+}
+
+fn x86_call_target(obj: &nocompiler_format::Object, op_addr: u64) -> u64 {
+    let bytes = obj.memory.slice(Addr(op_addr), 5).expect("call bytes");
+    assert_eq!(bytes[0], 0xe8, "expected CALL rel32 at {op_addr:#x}");
+    let disp = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+    ((op_addr as i128) + 5 + (disp as i128)) as u64
+}
+
+#[test]
+fn arm64_multisection_object_resolves_sec2_symbols_and_branches() {
+    let mut sec1 = Vec::new();
+    sec1.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x0: bl _in_sec2
+    sec1.extend_from_slice(&0x1400_0000u32.to_le_bytes()); // 0x4: b _bystander
+    let sec2 = 0xd65f_03c0u32.to_le_bytes(); // 0x8: ret (_in_sec2)
+    let sec3 = 0xd65f_03c0u32.to_le_bytes(); // 0xc: ret (_bystander)
+    let data = build_multisection_object(
+        0x0100_000c, // ARM64
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec1,
+                relocs: &[(0x0, 0, true, 2, true, 2), (0x4, 1, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__mycode",
+                addr: 0x8,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text2",
+                addr: 0xc,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec3,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[
+            SynthSym {
+                name: "_in_sec2",
+                ntype: 0x0f,
+                nsect: 2,
+                nvalue: 0x8,
+            },
+            SynthSym {
+                name: "_bystander",
+                ntype: 0x0f,
+                nsect: 3,
+                nvalue: 0xc,
+            },
+        ],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load arm64 multisection object");
+    assert_eq!(b_or_bl_target(&obj, 0x1_0000_0000), 0x1_0000_0008);
+    assert_eq!(b_or_bl_target(&obj, 0x1_0000_0004), 0x1_0000_000c);
+    let in_sec2 = obj.symbols.iter().find(|s| s.name == "in_sec2").unwrap();
+    let bystander = obj.symbols.iter().find(|s| s.name == "bystander").unwrap();
+    assert_eq!(in_sec2.addr, Addr(0x1_0000_0008));
+    assert_eq!(bystander.addr, Addr(0x1_0000_000c));
+    assert!(obj.memory.is_executable(in_sec2.addr));
+    assert!(obj.memory.is_executable(bystander.addr));
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.applied")
+            .map(String::as_str),
+        Some("2")
+    );
+}
+
+#[test]
+fn x86_64_multisection_object_resolves_sec2_symbols_and_calls() {
+    let sec1 = [0xe8u8, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90]; // 0x0: call _in_sec2
+    let sec2 = [0xc3u8, 0x90, 0x90, 0x90]; // 0x8: ret (_in_sec2)
+    let sec3 = [0xc3u8, 0x90, 0x90, 0x90]; // 0xc: ret (_bystander)
+    let data = build_multisection_object(
+        0x0100_0007, // x86_64
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &sec1,
+                relocs: &[(0x1, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__mycode",
+                addr: 0x8,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text2",
+                addr: 0xc,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &sec3,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[
+            SynthSym {
+                name: "_in_sec2",
+                ntype: 0x0f,
+                nsect: 2,
+                nvalue: 0x8,
+            },
+            SynthSym {
+                name: "_bystander",
+                ntype: 0x0f,
+                nsect: 3,
+                nvalue: 0xc,
+            },
+        ],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load x86_64 multisection object");
+    assert_eq!(x86_call_target(&obj, 0x1_0000_0000), 0x1_0000_0008);
+    assert_eq!(
+        obj.symbols
+            .iter()
+            .find(|s| s.name == "in_sec2")
+            .unwrap()
+            .addr,
+        Addr(0x1_0000_0008)
+    );
+    assert_eq!(
+        obj.symbols
+            .iter()
+            .find(|s| s.name == "bystander")
+            .unwrap()
+            .addr,
+        Addr(0x1_0000_000c)
+    );
+}
+
+#[test]
+fn arm64_overflowing_section_does_not_shift_later_nsect_indices() {
+    let mut sec2 = Vec::new();
+    sec2.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret (_callee)
+    sec2.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // bl _callee
+    let data = build_multisection_object(
+        0x0100_000c,
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__huge",
+                addr: 0x0,
+                size_override: Some(u64::MAX),
+                align: 0,
+                flags: 0x1, // S_ZEROFILL
+                body: &[],
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x10,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[(0x4, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[SynthSym {
+            name: "_callee",
+            ntype: 0x0f,
+            nsect: 2,
+            nvalue: 0x10,
+        }],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load with overflowing sec1");
+    assert_eq!(
+        obj.symbols
+            .iter()
+            .find(|s| s.name == "callee")
+            .unwrap()
+            .addr,
+        Addr(0x1_0000_0000)
+    );
+    assert_eq!(bl_target(&obj, 0x1_0000_0004), 0x1_0000_0000);
+}
+
+#[test]
+fn arm64_lying_nreloc_bounded_preserves_sec2_and_never_corrupts_ret() {
+    let mut sec1 = Vec::new();
+    sec1.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // 0x0: ret (must stay ret)
+    sec1.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x4: bl _callee
+    let mut sec2 = Vec::new();
+    sec2.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x8: bl _callee
+    let data = build_multisection_object(
+        0x0100_000c,
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec1,
+                relocs: &[(0x4, 0, true, 2, true, 2)],
+                extra_nreloc: u32::MAX - 1,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text2",
+                addr: 0x8,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[(0x0, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[SynthSym {
+            name: "_callee",
+            ntype: 0x0f,
+            nsect: 1,
+            nvalue: 0x0,
+        }],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load lying multisection object");
+    let sec1_word = u32::from_le_bytes(
+        obj.memory
+            .slice(Addr(0x1_0000_0000), 4)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(sec1_word, 0xd65f_03c0, "ret was corrupted");
+    assert_eq!(bl_target(&obj, 0x1_0000_0004), 0x1_0000_0000);
+    assert_eq!(bl_target(&obj, 0x1_0000_0008), 0x1_0000_0000);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.applied")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert!(
+        obj.warnings
+            .iter()
+            .any(|w| w.contains("fit before the next table or end of file")),
+        "expected honest truncation warning, got {:?}",
+        obj.warnings
+    );
+    assert!(
+        !obj.warnings.iter().any(|w| w.contains("exceeding the cap")),
+        "unexpected cap warning: {:?}",
+        obj.warnings
+    );
+
+    // Direct BRANCH26 targeting `ret` must be rejected instead of becoming `svc #0`.
+    let bad = build_arm64_reloc_object(
+        &0xd65f_03c0u32.to_le_bytes(),
+        &[(0x00, 1, true, 2, true, 2)],
+        0,
+    );
+    let obj = load(&bad, &LoadOptions::default()).expect("load branch26 on ret");
+    let word = u32::from_le_bytes(
+        obj.memory
+            .slice(Addr(0x1_0000_0000), 4)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(word, 0xd65f_03c0);
+    assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Overflowing/out-of-range reloff in sec1 continues to sec2.
+    let bad_reloff = build_multisection_object(
+        0x0100_000c,
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec1,
+                relocs: &[],
+                extra_nreloc: 1,
+                reloff_override: Some(u32::MAX),
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text2",
+                addr: 0x8,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[(0x0, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[SynthSym {
+            name: "_callee",
+            ntype: 0x0f,
+            nsect: 1,
+            nvalue: 0x0,
+        }],
+    );
+    let obj = load(&bad_reloff, &LoadOptions::default()).expect("load bad reloff");
+    assert_eq!(bl_target(&obj, 0x1_0000_0008), 0x1_0000_0000);
+    assert!(
+        obj.warnings
+            .iter()
+            .any(|w| w.contains("fit before the next table or end of file"))
+    );
+}
+
+#[test]
+fn arm64_reloc_addend_validates_raddr_and_flags() {
+    let mut text = Vec::new();
+    text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // 0x0: ret (_callee)
+    text.extend_from_slice(&0xd503_201fu32.to_le_bytes()); // 0x4: nop
+    text.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x8: bl _callee
+
+    for bad_addend in [
+        (0x00, 4, false, 2, false, 10), // mismatched r_address
+        (0x08, 4, false, 2, true, 10),  // r_extern=true
+        (0x08, 4, true, 2, false, 10),  // r_pcrel=true
+        (0x08, 4, false, 0, false, 10), // r_length!=2
+    ] {
+        let data = build_arm64_reloc_object(&text, &[bad_addend, (0x08, 1, true, 2, true, 2)], 0);
+        let obj = load(&data, &LoadOptions::default()).expect("load bad addend");
+        assert_eq!(
+            bl_target(&obj, 0x1_0000_0008),
+            0x1_0000_0000,
+            "bad addend {bad_addend:?} was applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "bad addend {bad_addend:?} not counted unresolved"
+        );
+    }
+
+    // Trailing unpaired valid ADDEND in sec1 counts unresolved and must not leak to sec2.
+    let sec2 = 0x9400_0000u32.to_le_bytes();
+    let data = build_multisection_object(
+        0x0100_000c,
+        &[
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &text,
+                relocs: &[(0x00, 4, false, 2, false, 10)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text2",
+                addr: 0xc,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &sec2,
+                relocs: &[(0x00, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[SynthSym {
+            name: "_callee",
+            ntype: 0x0f,
+            nsect: 1,
+            nvalue: 0x0,
+        }],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load trailing addend");
+    assert_eq!(bl_target(&obj, 0x1_0000_000c), 0x1_0000_0000);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn arm64_reloc_hardening_scattered_unaligned_and_i128_range() {
+    let mut text = Vec::new();
+    text.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+    text.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+
+    // On 64-bit Mach-O, bit 31 in r_address is not R_SCATTERED and must count unresolved.
+    let scattered64 = build_arm64_reloc_object(&text, &[(0x8000_0000, 1, true, 2, true, 2)], 0);
+    let obj = load(&scattered64, &LoadOptions::default()).expect("load bit31 r_address");
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Unaligned r_address=1 for ARM64_RELOC_BRANCH26 must be rejected.
+    let unaligned = build_arm64_reloc_object(&text, &[(0x01, 1, true, 2, true, 2)], 0);
+    let obj = load(&unaligned, &LoadOptions::default()).expect("load unaligned r_address");
+    assert_eq!(bl_target(&obj, 0x1_0000_0000), 0x1_0000_0000);
+    assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // N_ABS at 0xffff_ffff_ffff_fffc with place=0 would wrap to -4 under 64-bit wrapping_sub.
+    let wrap = build_multisection_object(
+        0x0100_000c,
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            addr: 0x0,
+            size_override: None,
+            align: 2,
+            flags: 0x8000_0400,
+            body: &0x9400_0000u32.to_le_bytes(),
+            relocs: &[(0x00, 0, true, 2, true, 2)],
+            extra_nreloc: 0,
+            reloff_override: None,
+        }],
+        &[SynthSym {
+            name: "_wrap",
+            ntype: 0x03,
+            nsect: 0,
+            nvalue: 0xffff_ffff_ffff_fffc,
+        }],
+    );
+    let opts = LoadOptions {
+        base: Some(Addr(0)),
+        ..LoadOptions::default()
+    };
+    let obj = load(&wrap, &opts).expect("load wrap N_ABS");
+    assert_eq!(bl_target(&obj, 0), 0);
+    assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn lc_main_without_text_segment_warns_and_returns_none() {
+    fn build_exec(segname: &str, entryoff: u64) -> Vec<u8> {
+        let header_size = 32usize;
+        let seg_cmd_size = 72usize + 80usize;
+        let main_cmd_size = 24usize;
+        let sizeofcmds = seg_cmd_size + main_cmd_size;
+        let text_fileoff = 0x400usize;
+        let mut b = Vec::new();
+        b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        b.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        b.extend_from_slice(&0x19u32.to_le_bytes());
+        b.extend_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+        push_fixed16(&mut b, segname);
+        b.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        b.extend_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0x404u64.to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        push_fixed16(&mut b, "__text");
+        push_fixed16(&mut b, "__TEXT");
+        b.extend_from_slice(&0x1_0000_0400u64.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&(text_fileoff as u32).to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0x8000_0400u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        b.extend_from_slice(&0x8000_0028u32.to_le_bytes());
+        b.extend_from_slice(&(main_cmd_size as u32).to_le_bytes());
+        b.extend_from_slice(&entryoff.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+
+        assert_eq!(b.len(), header_size + sizeofcmds);
+        b.resize(text_fileoff, 0);
+        b.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        b
+    }
+
+    let missing_seg = load(&build_exec("__FAKE", 0x400), &LoadOptions::default()).unwrap();
+    assert_eq!(missing_seg.entry, None);
+    assert!(
+        missing_seg
+            .warnings
+            .iter()
+            .any(|w| w.contains("LC_MAIN with no __TEXT segment")),
+        "warnings={:?}",
+        missing_seg.warnings
+    );
+
+    let oob_entry = load(&build_exec("__TEXT", 0x900), &LoadOptions::default()).unwrap();
+    assert_eq!(oob_entry.entry, None);
+    assert!(
+        oob_entry
+            .warnings
+            .iter()
+            .any(|w| w.contains("outside __TEXT")),
+        "warnings={:?}",
+        oob_entry.warnings
+    );
+}

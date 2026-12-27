@@ -98,51 +98,67 @@ fn objdump_oracle() -> (&'static str, &'static [&'static str], bool) {
     }
 }
 
+fn parse_objdump_line(l: &str, is_llvm: bool) -> Option<Line> {
+    // GNU:  "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
+    // LLVM: "       0: d5300000     \tmrs\tx0, S2_0_C0_C0_0"
+    let (left, rest) = l.split_once(":\t").or_else(|| l.split_once(": "))?;
+    let addr = u64::from_str_radix(left.trim(), 16).ok()?;
+    let mut parts = rest.splitn(2, '\t');
+    let hex = parts.next()?.trim();
+    if hex.len() != 8 {
+        return None;
+    }
+    let word = u32::from_str_radix(hex, 16).ok()?;
+    // No text at all: objdump could not decode it either.
+    let body = parts.next()?;
+    // Drop the symbolic suffix and objdump's alias/value comments.
+    let body = body.split("//").next().unwrap_or(body);
+    let body = if is_llvm {
+        let body = body.trim_start_matches('\t');
+        let body = body.split(" ;").next().unwrap_or(body);
+        body.split("\t;").next().unwrap_or(body)
+    } else {
+        body
+    };
+    let body = match body.find(" <") {
+        Some(i) => &body[..i],
+        None => body,
+    };
+    Some(Line {
+        addr,
+        word,
+        text: unprefixed(body.trim_end()),
+    })
+}
+
 fn objdump(path: &Path) -> Vec<Line> {
-    let (tool, args, _) = objdump_oracle();
+    let (tool, args, is_llvm) = objdump_oracle();
     let out = Command::new(tool)
         .args(args)
         .arg(path)
         .output()
         .expect("objdump");
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = Vec::new();
-    for l in text.lines() {
-        // GNU:  "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
-        // LLVM: "       0: d5300000     \tmrs\tx0, S2_0_C0_C0_0"
-        let Some((left, rest)) = l.split_once(":\t").or_else(|| l.split_once(": ")) else {
-            continue;
-        };
-        let Ok(addr) = u64::from_str_radix(left.trim(), 16) else {
-            continue;
-        };
-        let mut parts = rest.splitn(2, '\t');
-        let Some(hex) = parts.next() else { continue };
-        let hex = hex.trim();
-        if hex.len() != 8 {
-            continue;
-        }
-        let Ok(word) = u32::from_str_radix(hex, 16) else {
-            continue;
-        };
-        let Some(body) = parts.next() else {
-            // No text at all: objdump could not decode it either.
-            continue;
-        };
-        // Drop the symbolic suffix and objdump's alias/value comments.
-        let body = body.split("//").next().unwrap_or(body);
-        let body = body.split(" ;").next().unwrap_or(body);
-        let body = match body.find(" <") {
-            Some(i) => &body[..i],
-            None => body,
-        };
-        lines.push(Line {
-            addr,
-            word,
-            text: unprefixed(body.trim_end()),
-        });
-    }
-    lines
+    text.lines()
+        .filter_map(|l| parse_objdump_line(l, is_llvm))
+        .collect()
+}
+
+#[test]
+fn parse_objdump_line_gates_llvm_comments_and_tabs() {
+    let gnu =
+        parse_objdump_line("  4006e8:\t52800020 \tmov\tw0, #0x1 ; keep", false).expect("gnu line");
+    assert_eq!(gnu.addr, 0x4006e8);
+    assert_eq!(gnu.word, 0x5280_0020);
+    assert_eq!(gnu.text, "mov\tw0, #0x1 ; keep");
+
+    let llvm_space = parse_objdump_line("       0: 52800020     \tmov\tw0, #0x1 ; =1", true)
+        .expect("llvm space comment");
+    assert_eq!(llvm_space.text, "mov\tw0, #0x1");
+
+    let llvm_tab = parse_objdump_line("       4: 52800020     \t\tmov\tw0, #0x1\t; =1", true)
+        .expect("llvm tab comment and extra tab");
+    assert_eq!(llvm_tab.text, "mov\tw0, #0x1");
 }
 
 /// Strip the `0x` objdump puts on a branch target it has no symbol for.
