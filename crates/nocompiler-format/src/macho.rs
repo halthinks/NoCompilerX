@@ -1015,14 +1015,16 @@ fn vex_evex_imm_len(map: u8, op: u8, is_evex: bool) -> Option<(bool, usize)> {
 
 /// Minimal 64-bit x86 instruction-length step for verifying direct branch
 /// relocations at real instruction boundaries. Rejects `0x66` operand-size
-/// overrides on `call`/`jmp`/`jcc` and distinguishes immediate bytes (such as
-/// `pushq $0x66; callq _target`) from opcode prefixes.
+/// overrides and `0xf0` LOCK prefixes on `call`/`jmp`/`jcc`, tracks the last
+/// `0xf2`/`0xf3` prefix for SSE4a `0x0f 0x78` (requiring `/0` for `EXTRQ`),
+/// and distinguishes immediate bytes (such as `pushq $0x66; callq _target`)
+/// from opcode prefixes.
 fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
     let mut pos = 0usize;
     let mut opsize = false;
     let mut addrsize = false;
-    let mut has_f2 = false;
-    let mut has_f3 = false;
+    let mut has_lock = false;
+    let mut last_rep: Option<u8> = None;
     let mut has_vex_forbidden_prefix = false;
     while pos < bytes.len() && pos < 15 {
         match bytes[pos] {
@@ -1032,13 +1034,16 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
             }
             0x67 => addrsize = true,
             0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {}
-            0xf0 => has_vex_forbidden_prefix = true,
+            0xf0 => {
+                has_lock = true;
+                has_vex_forbidden_prefix = true;
+            }
             0xf2 => {
-                has_f2 = true;
+                last_rep = Some(0xf2);
                 has_vex_forbidden_prefix = true;
             }
             0xf3 => {
-                has_f3 = true;
+                last_rep = Some(0xf3);
                 has_vex_forbidden_prefix = true;
             }
             _ => break,
@@ -1103,9 +1108,10 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
         }
         return match op2 {
             0x80..=0x8f => {
-                let imm = if opsize { 2usize } else { 4usize };
-                let branch = (!opsize).then_some(pos);
-                finish_x86_64_step(bytes, pos.checked_add(imm)?, branch)
+                if opsize || has_lock {
+                    return None;
+                }
+                finish_x86_64_step(bytes, pos.checked_add(4)?, Some(pos))
             }
             0x05..=0x09
             | 0x0b
@@ -1121,11 +1127,14 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
                 finish_x86_64_step(bytes, end.checked_add(1)?, None)
             }
-            0x78 if (opsize || has_f2)
-                && !has_f3
+            0x78 if (last_rep == Some(0xf2) || (last_rep.is_none() && opsize))
                 && bytes.get(pos).is_some_and(|&modrm| (modrm >> 6) == 3) =>
             {
-                let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+                // AMD64 APM Vol 4: `EXTRQ imm8, imm8` (`66 0F 78 /0 ib ib`) requires `reg == 0`.
+                if last_rep.is_none() && reg != 0 {
+                    return None;
+                }
                 finish_x86_64_step(bytes, end.checked_add(2)?, None)
             }
             _ => {
@@ -1137,9 +1146,10 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
 
     match op {
         0xe8 | 0xe9 => {
-            let imm = if opsize { 2usize } else { 4usize };
-            let branch = (!opsize).then_some(pos);
-            finish_x86_64_step(bytes, pos.checked_add(imm)?, branch)
+            if opsize || has_lock {
+                return None;
+            }
+            finish_x86_64_step(bytes, pos.checked_add(4)?, Some(pos))
         }
         0x00..=0x03
         | 0x08..=0x0b

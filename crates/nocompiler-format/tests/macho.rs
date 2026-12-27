@@ -3342,3 +3342,397 @@ fn data_ranges_same_span_warns_deterministically_by_index() {
         obj.warnings
     );
 }
+
+#[test]
+fn x86_64_sse4a_last_rep_prefix_wins_and_extrq_reg0() {
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        (
+            "f3_f2_insertq_imm2_e8",
+            &[0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "66_f3_f2_insertq_imm2_e8",
+            &[
+                0x66, 0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "f3_66_f2_insertq_imm2_e8",
+            &[
+                0xf3, 0x66, 0xf2, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "67_f3_f2_insertq_imm2_e8",
+            &[
+                0x67, 0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "f3_f2_48_insertq_imm2_e8",
+            &[
+                0xf3, 0xf2, 0x48, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "f2_f3_f2_insertq_imm2_e8",
+            &[
+                0xf2, 0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "f2_66_insertq_imm2_e8",
+            &[0xf2, 0x66, 0x0f, 0x78, 0xc1, 0x50, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "66_extrq_reg1_imm2_e8",
+            &[0x66, 0x0f, 0x78, 0xc8, 0x50, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_extrq_reg1_then_call",
+            &[0x66, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+    ];
+    for &(label, body, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: body.len() as u64 - 1,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), body.len() as u64),
+            Some(body),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+
+    let valid_cases: &[(&str, &[u8], u32)] = &[
+        (
+            "f3_f2_insertq_then_call",
+            &[0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "f2_f3_vmread_then_call",
+            &[0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0],
+            6,
+        ),
+        (
+            "f3_f2_f3_vmread_then_call",
+            &[0xf3, 0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0],
+            7,
+        ),
+        (
+            "f2_48_insertq_reg1_then_call",
+            &[0xf2, 0x48, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "66_f2_insertq_reg1_then_call",
+            &[0x66, 0xf2, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "f3_66_vmread_then_call",
+            &[0xf3, 0x66, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0],
+            6,
+        ),
+    ];
+    for &(label, code, rel_off) in valid_cases {
+        let mut body = code.to_vec();
+        let target_off = body.len() as u64;
+        body.push(0xc3);
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: target_off,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.applied")
+                .map(String::as_str),
+            Some("1"),
+            "{label} applied: {:?}",
+            obj.metadata
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.unresolved"),
+            None,
+            "{label} unresolved"
+        );
+        assert_eq!(
+            x86_call_target(&obj, 0x1_0000_0000 + (rel_off - 1) as u64),
+            0x1_0000_0000 + target_off,
+            "{label} target"
+        );
+    }
+}
+
+#[test]
+fn x86_64_rejects_opsize_override_on_branches_and_jcc() {
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        (
+            "66_48_e8_rel32_byte5_e8",
+            &[0x66, 0x48, 0xe8, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_48_e9_rel32_byte5_e8",
+            &[0x66, 0x48, 0xe9, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_e8_rel32_byte4_e8",
+            &[0x66, 0xe8, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_e9_rel32_byte4_e8",
+            &[0x66, 0xe9, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_48_0f_84_rel32_byte6_e8",
+            &[0x66, 0x48, 0x0f, 0x84, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "66_0f_84_rel32_byte5_e8",
+            &[0x66, 0x0f, 0x84, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        ("66_e8", &[0x66, 0xe8, 0, 0, 0, 0, 0xc3], 2),
+        ("66_e9", &[0x66, 0xe9, 0, 0, 0, 0, 0xc3], 2),
+        ("66_0f_84", &[0x66, 0x0f, 0x84, 0, 0, 0, 0, 0xc3], 3),
+    ];
+    for &(label, body, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: body.len() as u64 - 1,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), body.len() as u64),
+            Some(body),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+
+    let valid_cases: &[(&str, &[u8], u32)] = &[
+        ("jmp_rel32", &[0xe9, 0, 0, 0, 0], 1),
+        ("je_rel32", &[0x0f, 0x84, 0, 0, 0, 0], 2),
+    ];
+    for &(label, code, rel_off) in valid_cases {
+        let mut body = code.to_vec();
+        let target_off = body.len() as u64;
+        body.push(0xc3);
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: target_off,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.applied")
+                .map(String::as_str),
+            Some("1"),
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.unresolved"),
+            None,
+            "{label} unresolved"
+        );
+    }
+}
+
+#[test]
+fn x86_64_rejects_lock_prefix_on_branches_and_jcc() {
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        ("lock_e8", &[0xf0, 0xe8, 0, 0, 0, 0, 0xc3], 2),
+        ("lock_e9", &[0xf0, 0xe9, 0, 0, 0, 0, 0xc3], 2),
+        ("lock_0f_84", &[0xf0, 0x0f, 0x84, 0, 0, 0, 0, 0xc3], 3),
+        ("lock_48_e8", &[0xf0, 0x48, 0xe8, 0, 0, 0, 0, 0xc3], 3),
+        (
+            "67_lock_0f_85",
+            &[0x67, 0xf0, 0x0f, 0x85, 0, 0, 0, 0, 0xc3],
+            4,
+        ),
+        ("lock_2e_e9", &[0xf0, 0x2e, 0xe9, 0, 0, 0, 0, 0xc3], 3),
+    ];
+    for &(label, body, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: body.len() as u64 - 1,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), body.len() as u64),
+            Some(body),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+
+    // Valid `lock addl $1, (%rax); callq _target` must still patch cleanly.
+    let body = [0xf0u8, 0x83, 0x00, 0x01, 0xe8, 0, 0, 0, 0, 0xc3];
+    let data = build_multisection_object(
+        0x0100_0007,
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            addr: 0,
+            size_override: None,
+            align: 0,
+            flags: 0x8000_0400,
+            body: &body,
+            relocs: &[(5, 0, true, 2, true, 2)],
+            extra_nreloc: 0,
+            reloff_override: None,
+        }],
+        &[SynthSym {
+            name: "_target",
+            ntype: 0x0f,
+            nsect: 1,
+            nvalue: 9,
+        }],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("lock addl then call");
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.applied")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(obj.metadata.get("macho.relocations.unresolved"), None);
+    assert_eq!(x86_call_target(&obj, 0x1_0000_0004), 0x1_0000_0009);
+}
