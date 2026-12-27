@@ -1017,11 +1017,12 @@ fn vex_evex_imm_len(map: u8, op: u8, is_evex: bool) -> Option<(bool, usize)> {
 /// relocations at real instruction boundaries. Rejects `0x66` operand-size
 /// overrides and `0xf0` LOCK prefixes on `call`/`jmp`/`jcc`, tracks the last
 /// `0xf2`/`0xf3` prefix for SSE4a `0x0f 0x78`/`0x0f 0x79` (failing closed on
-/// `0xf3`, `LOCK` on `0x0f 0x78`, `mod != 3` on `66`/`f2 0x0f 0x78`, and
-/// non-`/0` `EXTRQ`), rejects non-`/0` `0x8f` (AMD64 XOP / `#UD`) and invalid
-/// `0xc6`/`0xc7` extensions (keeping TSX `XABORT`/`XBEGIN` at `0xf8`), and
-/// distinguishes immediate bytes (such as `pushq $0x66; callq _target`) from
-/// opcode prefixes.
+/// `0xf3`, `LOCK`, `mod != 3` on `66`/`f2 0x0f 0x78`/`0x0f 0x79`, and non-`/0`
+/// `EXTRQ` immediate form), rejects non-`/0` `0x8f` (AMD64 XOP / `#UD`),
+/// invalid `0xc6`/`0xc7` extensions (keeping TSX `XABORT`/`XBEGIN` at `0xf8`),
+/// register-form `0x8d` (`LEA`), `0xfe /2..=/7`, `0xff /7`, and register-form
+/// far `0xff /3`/`/5`, and distinguishes immediate bytes (such as
+/// `pushq $0x66; callq _target`) from opcode prefixes.
 fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
     let mut pos = 0usize;
     let mut opsize = false;
@@ -1154,12 +1155,17 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
                 }
             }
             0x79 => {
-                // AMD64 APM / GNU objdump treat `F3 0F 79` as invalid/`(bad)` (3B),
-                // while LLVM 21/23 decode it as `vmwriteq` (4B); fail closed.
-                if last_rep == Some(0xf3) {
+                // AMD64 APM Vol 4 / GNU objdump reject `LOCK`, `F3`, and `mod != 3`
+                // on `66 0F 79` (`EXTRQ xmm1, xmm2`) and `F2 0F 79` (`INSERTQ xmm1, xmm2`),
+                // while LLVM 21/23 permissively decode `vmwriteq`; fail closed.
+                if has_lock || last_rep == Some(0xf3) {
                     return None;
                 }
+                let modrm = *bytes.get(pos)?;
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                if (last_rep == Some(0xf2) || opsize) && (modrm >> 6) != 3 {
+                    return None;
+                }
                 finish_x86_64_step(bytes, end, None)
             }
             _ => {
@@ -1185,12 +1191,37 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
         | 0x30..=0x33
         | 0x38..=0x3b
         | 0x63
-        | 0x84..=0x8e
+        | 0x84..=0x8c
+        | 0x8e
         | 0xd0..=0xd3
-        | 0xd8..=0xdf
-        | 0xfe
-        | 0xff => {
+        | 0xd8..=0xdf => {
             let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end, None)
+        }
+        0x8d => {
+            // `LEA` requires a memory operand; `mod == 3` is `#UD`.
+            let modrm = *bytes.get(pos)?;
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            if (modrm >> 6) == 3 {
+                return None;
+            }
+            finish_x86_64_step(bytes, end, None)
+        }
+        0xfe => {
+            // Only `FE /0` (`INC r/m8`) and `FE /1` (`DEC r/m8`) are valid.
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            if reg > 1 {
+                return None;
+            }
+            finish_x86_64_step(bytes, end, None)
+        }
+        0xff => {
+            // `FF /7` is `#UD`, and far `CALL`/`JMP` (`FF /3`, `FF /5`) require memory operands.
+            let modrm = *bytes.get(pos)?;
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            if reg == 7 || (matches!(reg, 3 | 5) && (modrm >> 6) == 3) {
+                return None;
+            }
             finish_x86_64_step(bytes, end, None)
         }
         0x8f => {

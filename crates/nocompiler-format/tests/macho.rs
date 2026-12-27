@@ -4035,3 +4035,263 @@ fn x86_64_r8_rejects_xop_invalid_sse4a_and_c6_c7_encodings() {
         );
     }
 }
+
+#[test]
+fn x86_64_r9_rejects_invalid_0f79_lea_fe_and_ff_encodings() {
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        // `66`/`F2 0F 79` (`EXTRQ`/`INSERTQ` reg-reg) require `mod == 3`.
+        (
+            "66_0f_79_00_then_e8",
+            &[0x66, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f2_0f_79_00_then_e8",
+            &[0xf2, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_0f_79_05_rip_then_e8",
+            &[0x66, 0x0f, 0x79, 0x05, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            9,
+        ),
+        (
+            "f2_0f_79_05_rip_then_e8",
+            &[0xf2, 0x0f, 0x79, 0x05, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            9,
+        ),
+        (
+            "66_0f_79_04_25_sib_then_e8",
+            &[
+                0x66, 0x0f, 0x79, 0x04, 0x25, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            10,
+        ),
+        (
+            "66_0f_79_04_sib_smuggled_e8",
+            &[0x66, 0x0f, 0x79, 0x04, 0xe8, 0, 0, 0, 0, 0x90, 0xc3],
+            5,
+        ),
+        (
+            "f3_f2_0f_79_00_then_e8",
+            &[0xf3, 0xf2, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_f2_0f_79_00_then_e8",
+            &[0x66, 0xf2, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f2_66_0f_79_00_then_e8",
+            &[0xf2, 0x66, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_f3_f2_0f_79_00_then_e8",
+            &[0x66, 0xf3, 0xf2, 0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        // `LOCK` is invalid on `VMWRITE`, `EXTRQ`, and `INSERTQ`.
+        (
+            "f0_0f_79_c0_lock_then_e8",
+            &[0xf0, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f0_66_0f_79_c0_lock_then_e8",
+            &[0xf0, 0x66, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f0_f2_0f_79_c0_lock_then_e8",
+            &[0xf0, 0xf2, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        // `0f78_edge` truncated / non-`/0` `EXTRQ` forms.
+        (
+            "66_0f_78_c0_noimm_then_e8",
+            &[0x66, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f2_0f_78_c0_noimm_then_e8",
+            &[0xf2, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_0f_78_c8_0804_then_e8",
+            &[0x66, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        // Invalid `0x8d` (`mod == 3`), `0xfe /2..=/7`, `0xff /7`, and far `0xff /3`/`/5` reg forms.
+        (
+            "8d_c0_lea_reg_then_e8",
+            &[0x8d, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "fe_10_bad_then_e8",
+            &[0xfe, 0x10, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "fe_38_bad_then_e8",
+            &[0xfe, 0x38, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "ff_38_bad_then_e8",
+            &[0xff, 0x38, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "ff_d8_lcall_reg_then_e8",
+            &[0xff, 0xd8, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "ff_e8_ljmp_reg_then_e8",
+            &[0xff, 0xe8, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+    ];
+    for &(label, body, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: body.len() as u64 - 1,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), body.len() as u64),
+            Some(body),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+
+    let valid_cases: &[(&str, &[u8], u32)] = &[
+        ("vmwrite_reg_call", &[0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0], 4),
+        ("vmwrite_mem_call", &[0x0f, 0x79, 0x00, 0xe8, 0, 0, 0, 0], 4),
+        (
+            "66_extrq_reg0_call",
+            &[0x66, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0],
+            5,
+        ),
+        (
+            "66_extrq_reg1_call",
+            &[0x66, 0x0f, 0x79, 0xc8, 0xe8, 0, 0, 0, 0],
+            5,
+        ),
+        (
+            "f2_insertq_reg0_call",
+            &[0xf2, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0],
+            5,
+        ),
+        (
+            "f2_insertq_reg1_call",
+            &[0xf2, 0x0f, 0x79, 0xc8, 0xe8, 0, 0, 0, 0],
+            5,
+        ),
+        (
+            "f3_f2_insertq_reg_call",
+            &[0xf3, 0xf2, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0],
+            6,
+        ),
+        (
+            "66_f3_f2_44_insertq_reg_call",
+            &[0x66, 0xf3, 0xf2, 0x44, 0x0f, 0x79, 0xc8, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "f3_f2_0f78_insertq_imm_call",
+            &[0xf3, 0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "f2_0f78_insertq_reg1_imm_call",
+            &[0xf2, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            7,
+        ),
+        ("lea_mem_call", &[0x8d, 0x00, 0xe8, 0, 0, 0, 0], 3),
+        ("incb_mem_call", &[0xfe, 0x00, 0xe8, 0, 0, 0, 0], 3),
+        ("decb_mem_call", &[0xfe, 0x08, 0xe8, 0, 0, 0, 0], 3),
+        ("lcall_mem_call", &[0xff, 0x18, 0xe8, 0, 0, 0, 0], 3),
+        ("ljmp_mem_call", &[0xff, 0x28, 0xe8, 0, 0, 0, 0], 3),
+        ("pushq_mem_call", &[0xff, 0x30, 0xe8, 0, 0, 0, 0], 3),
+    ];
+    for &(label, code, rel_off) in valid_cases {
+        let mut body = code.to_vec();
+        // Pad with two NOPs so the patched rel32 displacement is non-zero (+2).
+        body.extend_from_slice(&[0x90, 0x90]);
+        let target_off = body.len() as u64;
+        body.push(0xc3);
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: target_off,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.applied")
+                .map(String::as_str),
+            Some("1"),
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.unresolved"),
+            None,
+            "{label} unresolved"
+        );
+        assert_eq!(
+            x86_call_target(&obj, 0x1_0000_0000 + (rel_off - 1) as u64),
+            0x1_0000_0000 + target_off,
+            "{label} target"
+        );
+    }
+}
