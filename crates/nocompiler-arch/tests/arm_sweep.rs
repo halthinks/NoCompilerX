@@ -207,13 +207,15 @@ fn oracle(bytes: &[u8], thumb: bool) -> Option<BTreeMap<usize, String>> {
         text.push('\n');
     }
     std::fs::write(&src, text).ok()?;
+    // Match the object's `.ARM.attributes` to the objdump triple below so LLVM
+    // 23+ does not pull ARMv7-A NEON encodings into the `thumbv7em` sweep.
+    let march = if thumb {
+        "-march=armv7e-m"
+    } else {
+        "-march=armv7-a"
+    };
     let built = Command::new(cc)
-        .args([
-            "--target=arm-unknown-linux-gnueabi",
-            "-march=armv7-a",
-            "-c",
-            "-o",
-        ])
+        .args(["--target=arm-unknown-linux-gnueabi", march, "-c", "-o"])
         .arg(&obj)
         .arg(&src)
         .output()

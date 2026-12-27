@@ -17,13 +17,17 @@ mkdir -p "$out"
 # happens to say. So the toolchain is chosen by target, not by host, and a host
 # with no AArch64 compiler stops here rather than building a corpus whose names
 # are wrong.
-case "$(uname -m)" in
-  aarch64 | arm64) triple= ;;
+case "$(uname -s):$(uname -m)" in
+  Linux:aarch64 | Linux:arm64) triple= ;;
   *)
     triple=aarch64-linux-gnu-
     if [ -z "${CC:-}" ] && ! command -v "${triple}gcc" > /dev/null; then
-      echo "build-fixtures.sh: this host is $(uname -m) and has no AArch64 compiler." >&2
-      echo "  apt-get install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu" >&2
+      echo "build-fixtures.sh: this host is $(uname -s) $(uname -m) and has no AArch64 Linux ELF compiler." >&2
+      if [ "$(uname -s)" = Darwin ]; then
+        echo "  native macOS gcc emits Mach-O rather than Linux ELF; install an aarch64-linux-gnu cross toolchain" >&2
+      else
+        echo "  apt-get install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu" >&2
+      fi
       echo "  (or set CC/CXX/STRIP to one, if it is called something else)" >&2
       exit 1
     fi

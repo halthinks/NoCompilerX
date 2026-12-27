@@ -37,6 +37,30 @@ const EXCLUDED: &[&str] = &[
     "dret",
 ];
 
+/// LLVM 23+ prints Zicbop cache hints (`prefetch.{i,r,w}`) unconditionally even
+/// without `+zicbop` and with `-M no-aliases`. They occupy `ori zero, rs1, imm12`
+/// with `imm12[4:0]` in `{0, 1, 3}`, so require an exact register and aligned
+/// offset match rather than skipping the instruction.
+fn zicbop_prefetch_alias(word: u32, ours: &str) -> Option<String> {
+    if (word & 0x7fff) != 0x6013 {
+        return None;
+    }
+    let imm12 = (word as i32) >> 20;
+    let kind = match imm12 & 0x1f {
+        0 => "prefetch.i",
+        1 => "prefetch.r",
+        3 => "prefetch.w",
+        _ => return None,
+    };
+    let rest = ours.strip_prefix("ori zero, ")?;
+    let (rs1, imm_s) = rest.split_once(", ")?;
+    let parsed_imm: i32 = imm_s.parse().ok()?;
+    if parsed_imm != imm12 {
+        return None;
+    }
+    Some(format!("{kind} {}({rs1})", imm12 & !0x1f))
+}
+
 /// The hypervisor extension's loads, stores and fences, which LLVM 15 decodes
 /// without being asked to: privileged, so outside a user-mode profile.
 fn is_excluded(m: &str) -> bool {
@@ -158,10 +182,16 @@ fn corpus() -> Vec<u32> {
         x ^= x >> 7;
         x ^= x << 17;
         let r = (x >> 16) as u32;
-        // Low bits 11: a 32-bit encoding. llvm-mc reads its input as a byte
-        // stream and would resynchronise after a 16-bit parcel.
+        // Low bits 11 with bits 4:2 != 111: a 32-bit encoding. llvm-mc reads its
+        // input as a byte stream, so both 16-bit parcels and >=48-bit prefixes
+        // (`(w & 0x1f) == 0x1f`) would consume across lines under LLVM 23+.
         w.push(if i % 8 == 0 {
-            r | 3
+            let w32 = r | 3;
+            if (w32 & 0x1f) == 0x1f {
+                w32 & !0x1c
+            } else {
+                w32
+            }
         } else {
             (r & !0x7f) | opcodes[(x as usize) % opcodes.len()]
         });
@@ -182,11 +212,9 @@ fn decoder_agrees_with_llvm_mc() {
         match (nocompiler_rv::isa::decode(w), theirs) {
             (Some(i), Some(t)) => {
                 decoded += 1;
-                if i.asm_rel() != *t {
-                    wrong.push(format!(
-                        "{w:#010x}: nocompiler `{}`, llvm-mc `{t}`",
-                        i.asm_rel()
-                    ));
+                let ours = i.asm_rel();
+                if ours != *t && zicbop_prefetch_alias(w, &ours).as_deref() != Some(t.as_str()) {
+                    wrong.push(format!("{w:#010x}: nocompiler `{ours}`, llvm-mc `{t}`"));
                 }
             }
             (Some(i), None) => wrong.push(format!(
@@ -219,5 +247,31 @@ fn decoder_agrees_with_llvm_mc() {
         "{} disagreements:\n{}",
         wrong.len(),
         wrong[..wrong.len().min(40)].join("\n")
+    );
+}
+
+#[test]
+fn decoder_rejects_non_32bit_length_prefixes() {
+    // RISC-V reserves low bits `11111` (0x1f) for >=48-bit encodings and low bits != 11 for 16-bit parcels.
+    for low in [0x00u32, 0x01, 0x02, 0x1f, 0x3f, 0x5f, 0x7f] {
+        for hi in [0u32, 0x1155_7b00, 0xcd02_ed00, 0xffff_ff80] {
+            let word = hi | low;
+            assert!(
+                nocompiler_rv::isa::decode(word).is_none(),
+                "expected non-32-bit word {word:#010x} to be rejected"
+            );
+        }
+    }
+    assert_eq!(
+        zicbop_prefetch_alias(0x1e3d_6013, "ori zero, s10, 483").as_deref(),
+        Some("prefetch.w 480(s10)")
+    );
+    assert_eq!(
+        zicbop_prefetch_alias(0xf23f_e013, "ori zero, t6, -221").as_deref(),
+        Some("prefetch.w -224(t6)")
+    );
+    assert_eq!(
+        zicbop_prefetch_alias(0x1e3d_6013, "ori zero, s10, 482"),
+        None
     );
 }
