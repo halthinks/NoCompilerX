@@ -1016,9 +1016,12 @@ fn vex_evex_imm_len(map: u8, op: u8, is_evex: bool) -> Option<(bool, usize)> {
 /// Minimal 64-bit x86 instruction-length step for verifying direct branch
 /// relocations at real instruction boundaries. Rejects `0x66` operand-size
 /// overrides and `0xf0` LOCK prefixes on `call`/`jmp`/`jcc`, tracks the last
-/// `0xf2`/`0xf3` prefix for SSE4a `0x0f 0x78` (requiring `/0` for `EXTRQ`),
-/// and distinguishes immediate bytes (such as `pushq $0x66; callq _target`)
-/// from opcode prefixes.
+/// `0xf2`/`0xf3` prefix for SSE4a `0x0f 0x78`/`0x0f 0x79` (failing closed on
+/// `0xf3`, `LOCK` on `0x0f 0x78`, `mod != 3` on `66`/`f2 0x0f 0x78`, and
+/// non-`/0` `EXTRQ`), rejects non-`/0` `0x8f` (AMD64 XOP / `#UD`) and invalid
+/// `0xc6`/`0xc7` extensions (keeping TSX `XABORT`/`XBEGIN` at `0xf8`), and
+/// distinguishes immediate bytes (such as `pushq $0x66; callq _target`) from
+/// opcode prefixes.
 fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
     let mut pos = 0usize;
     let mut opsize = false;
@@ -1127,15 +1130,37 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
                 finish_x86_64_step(bytes, end.checked_add(1)?, None)
             }
-            0x78 if (last_rep == Some(0xf2) || (last_rep.is_none() && opsize))
-                && bytes.get(pos).is_some_and(|&modrm| (modrm >> 6) == 3) =>
-            {
-                let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
-                // AMD64 APM Vol 4: `EXTRQ imm8, imm8` (`66 0F 78 /0 ib ib`) requires `reg == 0`.
-                if last_rep.is_none() && reg != 0 {
+            0x78 => {
+                if has_lock || last_rep == Some(0xf3) {
                     return None;
                 }
-                finish_x86_64_step(bytes, end.checked_add(2)?, None)
+                let modrm = *bytes.get(pos)?;
+                let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+                let modrm_mod = modrm >> 6;
+                if last_rep == Some(0xf2) {
+                    // AMD64 APM Vol 4: `INSERTQ imm8, imm8` (`F2 0F 78 /r ib ib`) requires `mod == 3`.
+                    if modrm_mod != 3 {
+                        return None;
+                    }
+                    finish_x86_64_step(bytes, end.checked_add(2)?, None)
+                } else if opsize {
+                    // AMD64 APM Vol 4: `EXTRQ imm8, imm8` (`66 0F 78 /0 ib ib`) requires `mod == 3` and `reg == 0`.
+                    if modrm_mod != 3 || reg != 0 {
+                        return None;
+                    }
+                    finish_x86_64_step(bytes, end.checked_add(2)?, None)
+                } else {
+                    finish_x86_64_step(bytes, end, None)
+                }
+            }
+            0x79 => {
+                // AMD64 APM / GNU objdump treat `F3 0F 79` as invalid/`(bad)` (3B),
+                // while LLVM 21/23 decode it as `vmwriteq` (4B); fail closed.
+                if last_rep == Some(0xf3) {
+                    return None;
+                }
+                let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                finish_x86_64_step(bytes, end, None)
             }
             _ => {
                 let (end, _) = skip_x86_64_modrm(bytes, pos)?;
@@ -1160,12 +1185,21 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
         | 0x30..=0x33
         | 0x38..=0x3b
         | 0x63
-        | 0x84..=0x8f
+        | 0x84..=0x8e
         | 0xd0..=0xd3
         | 0xd8..=0xdf
         | 0xfe
         | 0xff => {
             let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end, None)
+        }
+        0x8f => {
+            // `POP r/m64` is strictly `8F /0`; non-zero `reg` is `#UD` on Intel64
+            // or an AMD64 XOP 3-byte prefix (`map_select` 8..=10).
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            if reg != 0 {
+                return None;
+            }
             finish_x86_64_step(bytes, end, None)
         }
         0x04
@@ -1207,12 +1241,30 @@ fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
             let (end, _) = skip_x86_64_modrm(bytes, pos)?;
             finish_x86_64_step(bytes, end.checked_add(imm16_32)?, None)
         }
-        0x6b | 0x80 | 0x83 | 0xc0 | 0xc1 | 0xc6 => {
+        0x6b | 0x80 | 0x83 | 0xc0 | 0xc1 => {
             let (end, _) = skip_x86_64_modrm(bytes, pos)?;
             finish_x86_64_step(bytes, end.checked_add(1)?, None)
         }
-        0x81 | 0xc7 => {
+        0xc6 => {
+            // `C6 /0` is `MOV r/m8, imm8`; `C6 F8 ib` is TSX `XABORT`. Other extensions are `#UD`.
+            let modrm = *bytes.get(pos)?;
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            if reg != 0 && modrm != 0xf8 {
+                return None;
+            }
+            finish_x86_64_step(bytes, end.checked_add(1)?, None)
+        }
+        0x81 => {
             let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end.checked_add(imm16_32)?, None)
+        }
+        0xc7 => {
+            // `C7 /0` is `MOV r/m, imm16/32`; `C7 F8 imm` is TSX `XBEGIN`. Other extensions are `#UD`.
+            let modrm = *bytes.get(pos)?;
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            if reg != 0 && modrm != 0xf8 {
+                return None;
+            }
             finish_x86_64_step(bytes, end.checked_add(imm16_32)?, None)
         }
         0xa0..=0xa3 => {

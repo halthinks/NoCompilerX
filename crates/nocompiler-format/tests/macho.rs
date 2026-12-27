@@ -2934,11 +2934,6 @@ fn x86_64_sse4a_extrq_insertq_and_vmx_boundaries() {
         ("vmread_reg_call", &[0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0], 4),
         ("vmwrite_reg_call", &[0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0], 4),
         (
-            "66_vmread_mem_call",
-            &[0x66, 0x0f, 0x78, 0x00, 0xe8, 0, 0, 0, 0],
-            5,
-        ),
-        (
             "extrq_reg_call",
             &[0x66, 0x0f, 0x79, 0xc1, 0xe8, 0, 0, 0, 0],
             5,
@@ -2947,16 +2942,6 @@ fn x86_64_sse4a_extrq_insertq_and_vmx_boundaries() {
             "insertq_reg_call",
             &[0xf2, 0x0f, 0x79, 0xc1, 0xe8, 0, 0, 0, 0],
             5,
-        ),
-        (
-            "f3_vmread_call",
-            &[0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0],
-            5,
-        ),
-        (
-            "66_f3_vmread_call",
-            &[0x66, 0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0],
-            6,
         ),
     ];
     for &(label, code, rel_off) in valid_cases {
@@ -3401,6 +3386,37 @@ fn x86_64_sse4a_last_rep_prefix_wins_and_extrq_reg0() {
             &[0x66, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0, 0xc3],
             7,
         ),
+        // `F3` last-rep and `66`/`F2` with `mod != 3` are invalid (`(bad)` in GNU objdump, `#UD` in AMD64 APM).
+        (
+            "66_vmread_mem_call",
+            &[0x66, 0x0f, 0x78, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f3_vmread_call",
+            &[0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_f3_vmread_call",
+            &[0x66, 0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f2_f3_vmread_then_call",
+            &[0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f3_f2_f3_vmread_then_call",
+            &[0xf3, 0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "f3_66_vmread_then_call",
+            &[0xf3, 0x66, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
     ];
     for &(label, body, rel_off) in reject_cases {
         let data = build_multisection_object(
@@ -3451,16 +3467,6 @@ fn x86_64_sse4a_last_rep_prefix_wins_and_extrq_reg0() {
             8,
         ),
         (
-            "f2_f3_vmread_then_call",
-            &[0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0],
-            6,
-        ),
-        (
-            "f3_f2_f3_vmread_then_call",
-            &[0xf3, 0xf2, 0xf3, 0x0f, 0x78, 0xc1, 0xe8, 0, 0, 0, 0],
-            7,
-        ),
-        (
             "f2_48_insertq_reg1_then_call",
             &[0xf2, 0x48, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
             8,
@@ -3469,11 +3475,6 @@ fn x86_64_sse4a_last_rep_prefix_wins_and_extrq_reg0() {
             "66_f2_insertq_reg1_then_call",
             &[0x66, 0xf2, 0x0f, 0x78, 0xc8, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
             8,
-        ),
-        (
-            "f3_66_vmread_then_call",
-            &[0xf3, 0x66, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0],
-            6,
         ),
     ];
     for &(label, code, rel_off) in valid_cases {
@@ -3608,6 +3609,8 @@ fn x86_64_rejects_opsize_override_on_branches_and_jcc() {
     ];
     for &(label, code, rel_off) in valid_cases {
         let mut body = code.to_vec();
+        // Pad with two NOPs so the patched rel32 displacement is non-zero (+2).
+        body.extend_from_slice(&[0x90, 0x90]);
         let target_off = body.len() as u64;
         body.push(0xc3);
         let data = build_multisection_object(
@@ -3644,6 +3647,27 @@ fn x86_64_rejects_opsize_override_on_branches_and_jcc() {
             None,
             "{label} unresolved"
         );
+        let patched = obj
+            .memory
+            .slice(Addr(0x1_0000_0000), body.len() as u64)
+            .expect("patched bytes");
+        assert_eq!(
+            &patched[..rel_off as usize],
+            &code[..rel_off as usize],
+            "{label} opcode mutated"
+        );
+        assert_eq!(
+            &patched[code.len()..],
+            &[0x90, 0x90, 0xc3],
+            "{label} trailing bytes mutated"
+        );
+        let disp = i32::from_le_bytes(
+            patched[rel_off as usize..rel_off as usize + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let target = ((0x1_0000_0000i128 + code.len() as i128) + disp as i128) as u64;
+        assert_eq!(target, 0x1_0000_0000 + target_off, "{label} target");
     }
 }
 
@@ -3735,4 +3759,279 @@ fn x86_64_rejects_lock_prefix_on_branches_and_jcc() {
     );
     assert_eq!(obj.metadata.get("macho.relocations.unresolved"), None);
     assert_eq!(x86_call_target(&obj, 0x1_0000_0004), 0x1_0000_0009);
+}
+
+#[test]
+fn x86_64_r8_rejects_xop_invalid_sse4a_and_c6_c7_encodings() {
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        // AMD64 XOP prefix (0x8f with ModRM.reg != 0) must not desync into disp8+imm32 `0xe8`.
+        (
+            "xop_bextr_mid_e8",
+            &[0x8f, 0xea, 0x78, 0x10, 0x40, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "xop_lwpins_mid_e8",
+            &[0x8f, 0xea, 0x78, 0x12, 0x40, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        // Invalid `0x8f /1..=/7` (#UD on Intel64).
+        (
+            "8f_c8_reg1_then_e8",
+            &[0x8f, 0xc8, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        (
+            "8f_08_reg1_then_e8",
+            &[0x8f, 0x08, 0xe8, 0, 0, 0, 0, 0xc3],
+            3,
+        ),
+        // Invalid `0x0f 0x78` prefix/mod combinations and LOCK prefix.
+        (
+            "f3_66_0f_78_c0_then_e8",
+            &[0xf3, 0x66, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "66_f3_0f_78_c0_then_e8",
+            &[0x66, 0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f2_f3_0f_78_c0_then_e8",
+            &[0xf2, 0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f3_0f_78_c0_then_e8",
+            &[0xf3, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_0f_78_00_then_e8",
+            &[0x66, 0x0f, 0x78, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f2_0f_78_00_then_e8",
+            &[0xf2, 0x0f, 0x78, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "66_f2_0f_78_00_then_e8",
+            &[0x66, 0xf2, 0x0f, 0x78, 0x00, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f3_f2_0f_78_01_then_e8",
+            &[0xf3, 0xf2, 0x0f, 0x78, 0x01, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "lock_0f_78_c0_then_e8",
+            &[0xf0, 0x0f, 0x78, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "lock_66_0f_78_c0_then_e8",
+            &[
+                0xf0, 0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        (
+            "lock_f2_0f_78_c0_then_e8",
+            &[
+                0xf0, 0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x04, 0xe8, 0, 0, 0, 0, 0xc3,
+            ],
+            8,
+        ),
+        // `F3 0F 79` is invalid in AMD64 APM / GNU objdump.
+        (
+            "f3_0f_79_c0_then_e8",
+            &[0xf3, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            5,
+        ),
+        (
+            "f3_66_0f_79_c0_then_e8",
+            &[0xf3, 0x66, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        (
+            "f2_f3_0f_79_c0_then_e8",
+            &[0xf2, 0xf3, 0x0f, 0x79, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3],
+            6,
+        ),
+        // Invalid `0xc6`/`0xc7` ModRM.reg extensions (only `/0` and `modrm == 0xf8` TSX are valid).
+        (
+            "c6_c8_reg1_then_e8",
+            &[0xc6, 0xc8, 0x01, 0xe8, 0, 0, 0, 0, 0xc3],
+            4,
+        ),
+        (
+            "c6_f0_reg6_then_e8",
+            &[0xc6, 0xf0, 0x01, 0xe8, 0, 0, 0, 0, 0xc3],
+            4,
+        ),
+        (
+            "c6_f9_reg7_rm1_then_e8",
+            &[0xc6, 0xf9, 0x01, 0xe8, 0, 0, 0, 0, 0xc3],
+            4,
+        ),
+        (
+            "c6_38_reg7_mem_then_e8",
+            &[0xc6, 0x38, 0x01, 0xe8, 0, 0, 0, 0, 0xc3],
+            4,
+        ),
+        (
+            "c7_c8_reg1_then_e8",
+            &[0xc7, 0xc8, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "c7_f0_reg6_then_e8",
+            &[0xc7, 0xf0, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "c7_f9_reg7_rm1_then_e8",
+            &[0xc7, 0xf9, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+        (
+            "c7_38_reg7_mem_then_e8",
+            &[0xc7, 0x38, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3],
+            7,
+        ),
+    ];
+    for &(label, body, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: body.len() as u64 - 1,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), body.len() as u64),
+            Some(body),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+
+    let valid_cases: &[(&str, &[u8], u32)] = &[
+        ("pop_rax_call", &[0x8f, 0xc0, 0xe8, 0, 0, 0, 0], 3),
+        ("pop_mem_rax_call", &[0x8f, 0x00, 0xe8, 0, 0, 0, 0], 3),
+        ("pop_r8_call", &[0x41, 0x8f, 0xc0, 0xe8, 0, 0, 0, 0], 4),
+        (
+            "66_44_extrq_imm_call",
+            &[0x66, 0x44, 0x0f, 0x78, 0xc0, 0x08, 0x04, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+        (
+            "66_f3_f2_insertq_8b_call",
+            &[
+                0x66, 0xf3, 0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x04, 0xe8, 0, 0, 0, 0,
+            ],
+            9,
+        ),
+        ("c6_movb_call", &[0xc6, 0xc0, 0x01, 0xe8, 0, 0, 0, 0], 4),
+        ("c6_xabort_call", &[0xc6, 0xf8, 0x01, 0xe8, 0, 0, 0, 0], 4),
+        (
+            "41_c6_xabort_call",
+            &[0x41, 0xc6, 0xf8, 0x01, 0xe8, 0, 0, 0, 0],
+            5,
+        ),
+        (
+            "c7_movl_call",
+            &[0xc7, 0xc0, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0],
+            7,
+        ),
+        (
+            "c7_xbegin_call",
+            &[0xc7, 0xf8, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0],
+            7,
+        ),
+        (
+            "66_c7_xbeginw_call",
+            &[0x66, 0xc7, 0xf8, 1, 0, 0xe8, 0, 0, 0, 0],
+            6,
+        ),
+        (
+            "48_c7_xbegin_call",
+            &[0x48, 0xc7, 0xf8, 1, 0, 0, 0, 0xe8, 0, 0, 0, 0],
+            8,
+        ),
+    ];
+    for &(label, code, rel_off) in valid_cases {
+        let mut body = code.to_vec();
+        let target_off = body.len() as u64;
+        body.push(0xc3);
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: target_off,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.applied")
+                .map(String::as_str),
+            Some("1"),
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.unresolved"),
+            None,
+            "{label} unresolved"
+        );
+        assert_eq!(
+            x86_call_target(&obj, 0x1_0000_0000 + (rel_off - 1) as u64),
+            0x1_0000_0000 + target_off,
+            "{label} target"
+        );
+    }
 }
