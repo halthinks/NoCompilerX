@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nocompiler_core::{Addr, Arch, Bits, Evidence};
-use nocompiler_format::{Format, LoadOptions, load, macho};
+use nocompiler_core::{Addr, Arch, Bits, Error, Evidence};
+use nocompiler_format::{Format, LoadOptions, SymbolKind, load, macho};
 
 fn corpus() -> Option<PathBuf> {
     let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/build");
@@ -1224,11 +1224,20 @@ fn fat64_segment_fileoff_overflow_warns_without_panic() {
     bad_fat.extend_from_slice(&0x100u64.to_be_bytes());
     bad_fat.extend_from_slice(&0u32.to_be_bytes());
     bad_fat.extend_from_slice(&0u32.to_be_bytes());
-    assert!(load(&bad_fat, &LoadOptions::default()).is_err());
+    assert!(matches!(
+        load(&bad_fat, &LoadOptions::default()),
+        Err(Error::BadField {
+            field: "fat_arch size",
+            ..
+        })
+    ));
 }
 
 #[test]
 fn fat_slice0_cannot_read_slice1_bytes_as_relocations() {
+    let mut slice0_body = Vec::new();
+    slice0_body.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x0: bl +0
+    slice0_body.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // 0x4: ret (_callee)
     let mut slice0 = build_multisection_object(
         0x0100_000c,
         &[SynthSection {
@@ -1238,7 +1247,7 @@ fn fat_slice0_cannot_read_slice1_bytes_as_relocations() {
             size_override: None,
             align: 2,
             flags: 0x8000_0400,
-            body: &0x9400_0000u32.to_le_bytes(),
+            body: &slice0_body,
             relocs: &[],
             extra_nreloc: 1,
             reloff_override: Some(0x100), // points straight into slice 1 at 0x200
@@ -1247,7 +1256,7 @@ fn fat_slice0_cannot_read_slice1_bytes_as_relocations() {
             name: "_callee",
             ntype: 0x0f,
             nsect: 1,
-            nvalue: 0x0,
+            nvalue: 0x4, // non-zero so unpatched bl +0 (0x1_0000_0000) cannot match
         }],
     );
     assert!(slice0.len() <= 0x100, "slice0={}", slice0.len());
@@ -1329,7 +1338,7 @@ fn duplicate_reloff_and_nsyms0_strtab_are_bounded() {
             name: "_caller",
             ntype: 0x0f,
             nsect: 1,
-            nvalue: 0x0,
+            nvalue: 0x4, // non-zero so neither unpatched bl +0 (0x0 or 0x8) matches
         }],
     );
     let obj = load(&hijack, &LoadOptions::default()).expect("load duplicate reloff");
@@ -1385,7 +1394,8 @@ fn duplicate_reloff_and_nsyms0_strtab_are_bounded() {
 fn reloc_section_addr_rejects_oob_and_underflow_and_non_sect_nsect() {
     let mut sec1 = Vec::new();
     sec1.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x0: bl _caller (OOB n_value)
-    sec1.extend_from_slice(&[0u8; 12]); // len = 0x10
+    sec1.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x4: bl _nosect_nsect (N_SECT, n_sect=0)
+    sec1.extend_from_slice(&[0u8; 8]); // len = 0x10
     let sec2 = 0xd65f_03c0u32.to_le_bytes(); // addr = 0x10, len = 0x4
     let data = build_multisection_object(
         0x0100_000c,
@@ -1398,7 +1408,7 @@ fn reloc_section_addr_rejects_oob_and_underflow_and_non_sect_nsect() {
                 align: 2,
                 flags: 0x8000_0400,
                 body: &sec1,
-                relocs: &[(0x0, 0, true, 2, true, 2)],
+                relocs: &[(0x0, 0, true, 2, true, 2), (0x4, 4, true, 2, true, 2)],
                 extra_nreloc: 0,
                 reloff_override: None,
             },
@@ -1432,7 +1442,7 @@ fn reloc_section_addr_rejects_oob_and_underflow_and_non_sect_nsect() {
                 name: "_end_lbl",
                 ntype: 0x0f,
                 nsect: 1,
-                nvalue: 0x10, // exact end-of-section label (valid)
+                nvalue: 0x10, // exact end-of-section label (valid addr, not inside sec1)
             },
             SynthSym {
                 name: "_abs_nsect",
@@ -1440,24 +1450,65 @@ fn reloc_section_addr_rejects_oob_and_underflow_and_non_sect_nsect() {
                 nsect: 1,
                 nvalue: 0x42,
             },
+            SynthSym {
+                name: "_nosect_nsect",
+                ntype: 0x0f, // N_SECT | N_EXT with invalid NO_SECT (n_sect=0)
+                nsect: 0,
+                nvalue: 0x10, // points into sec2 exec memory if unchecked
+            },
         ],
     );
     let obj = load(&data, &LoadOptions::default()).expect("load oob n_value");
-    let sym = |name| obj.symbols.iter().find(|s| s.name == name).unwrap().addr;
-    assert_eq!(sym("caller"), Addr::ZERO);
-    assert_eq!(sym("target"), Addr::ZERO);
-    assert_eq!(sym("end_lbl"), Addr(0x1_0000_0010));
-    assert_eq!(sym("abs_nsect"), Addr(0x42));
+    let sym = |name| obj.symbols.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(sym("caller").addr, Addr::ZERO);
+    assert_eq!(sym("target").addr, Addr::ZERO);
+    assert_eq!(sym("end_lbl").addr, Addr(0x1_0000_0010));
+    assert_eq!(sym("end_lbl").kind, SymbolKind::Object);
+    assert!(
+        !obj.function_hints
+            .iter()
+            .any(|h| h.name.as_deref() == Some("end_lbl")),
+        "one-past-the-end label leaked into function_hints: {:?}",
+        obj.function_hints
+    );
+    assert_eq!(sym("abs_nsect").addr, Addr(0x42));
+    assert!(
+        !obj.exports.iter().any(|e| e.name == "abs_nsect"),
+        "N_ABS symbol leaked into exports: {:?}",
+        obj.exports
+    );
+    assert_eq!(sym("nosect_nsect").addr, Addr::ZERO);
+    assert_eq!(sym("nosect_nsect").kind, SymbolKind::Object);
+    assert!(
+        !obj.exports.iter().any(|e| e.name == "nosect_nsect"),
+        "N_SECT n_sect=0 symbol leaked into exports: {:?}",
+        obj.exports
+    );
+    assert!(
+        !obj.function_hints
+            .iter()
+            .any(|h| h.name.as_deref() == Some("nosect_nsect")),
+        "N_SECT n_sect=0 symbol leaked into function_hints: {:?}",
+        obj.function_hints
+    );
     assert_eq!(bl_target(&obj, 0x1_0000_0000), 0x1_0000_0000);
+    assert_eq!(bl_target(&obj, 0x1_0000_0004), 0x1_0000_0004);
     assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
     assert_eq!(
         obj.metadata
             .get("macho.relocations.unresolved")
             .map(String::as_str),
-        Some("1")
+        Some("2")
     );
     assert!(obj.warnings.iter().any(|w| w.contains("caller")));
     assert!(obj.warnings.iter().any(|w| w.contains("target")));
+    assert!(
+        obj.warnings
+            .iter()
+            .any(|w| w.contains("nosect_nsect") && w.contains("section 0")),
+        "warnings={:?}",
+        obj.warnings
+    );
 }
 
 #[test]
@@ -1637,6 +1688,55 @@ fn x86_64_branch_reloc_checks_opcode() {
             .map(String::as_str),
         Some("2")
     );
+
+    // 0x66 operand-size overrides (rel16) and 0x0f 0xe8/0xe9 (PSUBSB/PSUBSW)
+    // must be rejected.
+    let prefixed = [
+        0x66u8, 0xe8, 0x00, 0x00, 0x00, 0x00, // 0x00: 66 e8 (rel_off=2)
+        0x66, 0xe9, 0x00, 0x00, 0x00, 0x00, // 0x06: 66 e9 (rel_off=8)
+        0x66, 0x0f, 0x80, 0x00, 0x00, 0x00, 0x00, // 0x0c: 66 0f 80 (rel_off=15)
+        0x0f, 0xe8, 0x00, 0x00, 0x00, 0x00, // 0x13: psubsb (rel_off=21)
+        0x0f, 0xe9, 0x00, 0x00, 0x00, 0x00, // 0x19: psubsw (rel_off=27)
+    ];
+    let bad_prefixed = build_multisection_object(
+        0x0100_0007,
+        &[SynthSection {
+            seg: "__TEXT",
+            sect: "__text",
+            addr: 0x0,
+            size_override: None,
+            align: 0,
+            flags: 0x8000_0400,
+            body: &prefixed,
+            relocs: &[
+                (2, 0, true, 2, true, 2),
+                (8, 0, true, 2, true, 2),
+                (15, 0, true, 2, true, 2),
+                (21, 0, true, 2, true, 2),
+                (27, 0, true, 2, true, 2),
+            ],
+            extra_nreloc: 0,
+            reloff_override: None,
+        }],
+        &[SynthSym {
+            name: "_target",
+            ntype: 0x0f,
+            nsect: 1,
+            nvalue: 0x0,
+        }],
+    );
+    let obj = load(&bad_prefixed, &LoadOptions::default()).expect("load prefixed x86_64");
+    assert_eq!(
+        obj.memory.slice(Addr(0x1_0000_0000), prefixed.len() as u64),
+        Some(&prefixed[..])
+    );
+    assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.unresolved")
+            .map(String::as_str),
+        Some("5")
+    );
 }
 
 #[test]
@@ -1745,4 +1845,307 @@ fn truncated_first_lc_segment_preserves_later_nsect_indices() {
         Addr(0x1_0000_0000)
     );
     assert_eq!(bl_target(&obj, 0x1_0000_0004), 0x1_0000_0000);
+}
+
+#[test]
+fn truncated_many_lc_segments_do_not_amplify_memory() {
+    let build_trunc_segs = |count: u32| -> Vec<u8> {
+        let seg_size = 72u32;
+        let mut b = Vec::with_capacity(32 + (count as usize) * (seg_size as usize));
+        b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        b.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&(count * seg_size).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..count {
+            b.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+            b.extend_from_slice(&seg_size.to_le_bytes());
+            push_fixed16(&mut b, "__DOS");
+            b.extend_from_slice(&0u64.to_le_bytes()); // vmaddr
+            b.extend_from_slice(&0u64.to_le_bytes()); // vmsize
+            b.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+            b.extend_from_slice(&0u64.to_le_bytes()); // filesize
+            b.extend_from_slice(&0u32.to_le_bytes()); // maxprot
+            b.extend_from_slice(&0u32.to_le_bytes()); // initprot
+            b.extend_from_slice(&65_536u32.to_le_bytes()); // nsects = caps.sections
+            b.extend_from_slice(&0u32.to_le_bytes()); // flags
+        }
+        b
+    };
+
+    // 200 truncated segments claiming 65,536 sections each must trip the
+    // cumulative section cap instead of allocating ~400 MiB.
+    let err = load(&build_trunc_segs(200), &LoadOptions::default()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::CapExceeded {
+                what: "sections",
+                requested: 131_072,
+                limit: 65_536,
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // A single truncated segment at the exact cap succeeds sparsely.
+    let obj = load(&build_trunc_segs(1), &LoadOptions::default()).expect("single truncated seg");
+    assert!(obj.sections.is_empty());
+    assert!(
+        obj.warnings
+            .iter()
+            .any(|w| w.contains("section table is truncated")),
+        "warnings={:?}",
+        obj.warnings
+    );
+}
+
+#[test]
+fn reloc_table_rejects_overlaps_and_in_table_reads() {
+    let mut sec1 = Vec::new();
+    sec1.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // 0x0: bl +0
+    sec1.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // 0x4: ret (_callee)
+    let sec2 = 0x9400_0000u32.to_le_bytes(); // 0x8: bl +0
+    let data_base = 32u32 + 72 + 160 + 24; // 288
+
+    // Helper: craft raw two-section MH_OBJECT with custom reloffs/nrelocs/file bytes.
+    let build_raw = |r0: (u32, u32), r1: (u32, u32), rel_bytes: &[u8]| -> Vec<u8> {
+        let symoff = data_base as usize + sec1.len() + sec2.len() + rel_bytes.len();
+        let stroff = symoff + 16;
+        let mut b = build_multisection_object(
+            0x0100_000c,
+            &[
+                SynthSection {
+                    seg: "__TEXT",
+                    sect: "__text",
+                    addr: 0x0,
+                    size_override: None,
+                    align: 2,
+                    flags: 0x8000_0400,
+                    body: &sec1,
+                    relocs: &[],
+                    extra_nreloc: r0.1,
+                    reloff_override: Some(r0.0),
+                },
+                SynthSection {
+                    seg: "__TEXT",
+                    sect: "__mycode",
+                    addr: 0x8,
+                    size_override: None,
+                    align: 2,
+                    flags: 0x8000_0400,
+                    body: &sec2,
+                    relocs: &[],
+                    extra_nreloc: r1.1,
+                    reloff_override: Some(r1.0),
+                },
+            ],
+            &[SynthSym {
+                name: "_callee",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: 0x4,
+            }],
+        );
+        // Splice custom reloc bytes before symtab and patch LC_SYMTAB offsets.
+        let sym_tail = b.split_off(data_base as usize + sec1.len() + sec2.len());
+        b.extend_from_slice(rel_bytes);
+        b.extend_from_slice(&sym_tail);
+        let sym_cmd = 32usize + 72 + 160;
+        b[sym_cmd + 8..sym_cmd + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
+        b[sym_cmd + 16..sym_cmd + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
+        b
+    };
+
+    // 1. Misaligned partial overlap: X (n=1) vs X+4 (n=1).
+    let mut mis = Vec::new();
+    push_reloc(&mut mis, 0, 0, true, 2, true, 2);
+    mis.extend_from_slice(&[0u8; 4]);
+    let obj = load(
+        &build_raw((data_base + 12, 1), (data_base + 16, 1), &mis),
+        &LoadOptions::default(),
+    )
+    .expect("misaligned overlap");
+    assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+    assert_eq!(
+        obj.warnings
+            .iter()
+            .filter(|w| w.contains("overlaps"))
+            .count(),
+        2,
+        "warnings={:?}",
+        obj.warnings
+    );
+
+    // 2. Aligned interior overlap (forward and reversed): X (n=2) vs X+8 (n=1).
+    let mut ali = Vec::new();
+    push_reloc(&mut ali, 0, 0, true, 2, true, 2);
+    push_reloc(&mut ali, 0, 0, true, 2, true, 2);
+    for (r0, r1) in [
+        ((data_base + 12, 2), (data_base + 20, 1)),
+        ((data_base + 20, 1), (data_base + 12, 2)),
+    ] {
+        let obj = load(&build_raw(r0, r1, &ali), &LoadOptions::default()).expect("aligned overlap");
+        assert_eq!(obj.metadata.get("macho.relocations.applied"), None);
+        assert_eq!(bl_target(&obj, 0x1_0000_0000), 0x1_0000_0000);
+        assert_eq!(bl_target(&obj, 0x1_0000_0008), 0x1_0000_0008);
+        assert_eq!(
+            obj.warnings
+                .iter()
+                .filter(|w| w.contains("overlaps"))
+                .count(),
+            2,
+            "r0={r0:?} r1={r1:?} warnings={:?}",
+            obj.warnings
+        );
+    }
+
+    // 3. reloff strictly inside symtab, strtab, own code bytes, and Mach-O header.
+    let mut fake_rel = Vec::new();
+    push_reloc(&mut fake_rel, 0, 0, true, 2, true, 2);
+    let base_obj = build_raw((0, 0), (0, 0), &[]);
+    let sym_cmd = 32usize + 72 + 160;
+    let symoff = u32::from_le_bytes(base_obj[sym_cmd + 8..sym_cmd + 12].try_into().unwrap());
+    let stroff = u32::from_le_bytes(base_obj[sym_cmd + 16..sym_cmd + 20].try_into().unwrap());
+    let cases = [
+        ("sym", symoff + 20, "overlaps symbol table"),
+        ("str", stroff + 2, "overlaps string table"),
+        ("code", data_base + 4, "overlaps section __TEXT,__text data"),
+        ("hdr", 16, "overlaps Mach-O header/load commands"),
+    ];
+    for (kind, bad_reloff, needle) in cases {
+        let mut img = build_raw((bad_reloff, 1), (0, 0), &[]);
+        match kind {
+            "str" => {
+                // Ensure strtab is big enough that bad_reloff sits strictly inside it
+                // and holds valid-looking reloc bytes.
+                let old_len = img.len();
+                img.resize(old_len + 16, b'A');
+                let off = bad_reloff as usize;
+                img[off..off + 8].copy_from_slice(&fake_rel);
+                let new_strsize = (img.len() as u32) - stroff;
+                img[sym_cmd + 20..sym_cmd + 24].copy_from_slice(&new_strsize.to_le_bytes());
+            }
+            "sym" => {
+                // Grow symtab with a fake 2nd symbol slot holding valid-looking reloc bytes
+                // while keeping symbol 0 (_callee) intact.
+                let pos = stroff as usize;
+                let tail = img.split_off(pos);
+                img.extend_from_slice(&[0u8; 16]);
+                img.extend_from_slice(&tail);
+                let off = bad_reloff as usize;
+                img[off..off + 8].copy_from_slice(&fake_rel);
+                img[sym_cmd + 12..sym_cmd + 16].copy_from_slice(&2u32.to_le_bytes());
+                img[sym_cmd + 16..sym_cmd + 20].copy_from_slice(&(stroff + 16).to_le_bytes());
+            }
+            _ => {}
+        }
+        let obj = load(&img, &LoadOptions::default()).expect("in-table reloff");
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "needle={needle} meta={:?}",
+            obj.metadata
+        );
+        assert!(
+            obj.warnings.iter().any(|w| w.contains(needle)),
+            "needle={needle} warnings={:?}",
+            obj.warnings
+        );
+    }
+}
+
+#[test]
+fn reloc_section_end_label_allows_negative_addend_without_function_hint() {
+    let data_sec = 0x1122_3344u32.to_le_bytes(); // __DATA,__data at 0x0..0x4
+    let exec_sec0 = 0xd65f_03c0u32.to_le_bytes(); // __TEXT,__first at 0x4..0x8 (ret)
+    let exec_sec1 = 0x9400_0000u32.to_le_bytes(); // __TEXT,__text at 0x8..0xc (bl _sec0_end - 4)
+    let data = build_multisection_object(
+        0x0100_000c,
+        &[
+            SynthSection {
+                seg: "__DATA",
+                sect: "__data",
+                addr: 0x0,
+                size_override: None,
+                align: 2,
+                flags: 0x0, // non-exec
+                body: &data_sec,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__first",
+                addr: 0x4,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &exec_sec0,
+                relocs: &[],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+            SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x8,
+                size_override: None,
+                align: 2,
+                flags: 0x8000_0400,
+                body: &exec_sec1,
+                relocs: &[
+                    (0x0, (-4i32 as u32) & 0x00ff_ffff, false, 2, false, 10), // ADDEND -4
+                    (0x0, 1, true, 2, true, 2),                               // BRANCH26 _sec0_end
+                ],
+                extra_nreloc: 0,
+                reloff_override: None,
+            },
+        ],
+        &[
+            SynthSym {
+                name: "_data_end_lbl",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: 0x4, // one past __data, coincides with __first start
+            },
+            SynthSym {
+                name: "_sec0_end",
+                ntype: 0x0f,
+                nsect: 2,
+                nvalue: 0x8, // one past __first (0x4 + 4), coincides with __text start
+            },
+            SynthSym {
+                name: "_real_fn",
+                ntype: 0x0f,
+                nsect: 2,
+                nvalue: 0x4,
+            },
+        ],
+    );
+    let obj = load(&data, &LoadOptions::default()).expect("load end_lbl addend");
+    for name in ["data_end_lbl", "sec0_end"] {
+        let s = obj.symbols.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.kind, SymbolKind::Object, "{name} became {:?}", s.kind);
+        assert!(
+            !obj.function_hints
+                .iter()
+                .any(|h| h.name.as_deref() == Some(name)),
+            "{name} poisoned function_hints: {:?}",
+            obj.function_hints
+        );
+    }
+    assert!(
+        obj.function_hints
+            .iter()
+            .any(|h| h.name.as_deref() == Some("real_fn") && h.addr == Addr(0x1_0000_0004)),
+        "real_fn missing from function_hints: {:?}",
+        obj.function_hints
+    );
+    // `bl _sec0_end - 4` must still resolve to 0x1_0000_0008 - 4 = 0x1_0000_0004.
+    assert_eq!(bl_target(&obj, 0x1_0000_0008), 0x1_0000_0004);
 }

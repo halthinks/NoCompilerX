@@ -223,7 +223,11 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
 
     let mut memory = MemoryMap::new();
     let mut sections: Vec<Section> = Vec::new();
-    let mut raw_sections: Vec<Option<SectionSlot>> = Vec::new();
+    // Sparse map keyed by 0-based section index so truncated section tables
+    // preserve later 1-based `n_sect` indices without allocating empty slots.
+    let mut raw_sections: BTreeMap<u64, SectionSlot> = BTreeMap::new();
+    let mut next_section_idx: u64 = 0;
+    let mut total_sections: u64 = 0;
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut imports: Vec<Import> = Vec::new();
@@ -314,15 +318,24 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
                     }
                 }
 
-                caps.check("sections", nsects as u64, caps.sections)?;
+                total_sections =
+                    total_sections
+                        .checked_add(nsects as u64)
+                        .ok_or(Error::CapExceeded {
+                            what: "sections",
+                            requested: u64::MAX,
+                            limit: caps.sections,
+                        })?;
+                caps.check("sections", total_sections, caps.sections)?;
                 for idx in 0..nsects {
                     let sect_size = if seg_wide { 80 } else { 68 };
                     let Ok(mut sec) = s.slice_at("section", s.pos(), sect_size) else {
                         warnings.push(format!("segment {name} section table is truncated"));
-                        raw_sections
-                            .extend(std::iter::repeat_with(|| None).take((nsects - idx) as usize));
+                        next_section_idx += (nsects - idx) as u64;
                         break;
                     };
+                    let sec_slot_idx = next_section_idx;
+                    next_section_idx += 1;
                     s.skip("section", sect_size)?;
                     let sectname = fixed_name(sec.bytes("sectname", 16)?);
                     let segname = fixed_name(sec.bytes("segname", 16)?);
@@ -348,12 +361,10 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
                         let alignment = 1u64 << align.min(16);
                         let Some(a) = next_free.checked_next_multiple_of(alignment.max(1)) else {
                             warnings.push(format!("section {full} does not fit the address space"));
-                            raw_sections.push(None);
                             continue;
                         };
                         let Some(end) = a.checked_add(size) else {
                             warnings.push(format!("section {full} does not fit the address space"));
-                            raw_sections.push(None);
                             continue;
                         };
                         next_free = end;
@@ -363,12 +374,10 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
                     };
                     let Some(range) = AddrRange::sized(Addr(va), size) else {
                         warnings.push(format!("section {full} does not fit the address space"));
-                        raw_sections.push(None);
                         continue;
                     };
                     let Some(sec_file_offset) = base.checked_add(offset) else {
                         warnings.push(format!("section {full} file offset {offset:#x} overflows"));
-                        raw_sections.push(None);
                         continue;
                     };
                     let file_size = if zerofill { 0 } else { size };
@@ -415,12 +424,15 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
                         write: !relocatable && prot(initprot).write,
                         kind: sflags,
                     });
-                    raw_sections.push(Some(SectionSlot {
-                        obj_idx,
-                        orig_addr: addr,
-                        reloff,
-                        nreloc,
-                    }));
+                    raw_sections.insert(
+                        sec_slot_idx,
+                        SectionSlot {
+                            obj_idx,
+                            orig_addr: addr,
+                            reloff,
+                            nreloc,
+                        },
+                    );
                 }
                 if name == "__TEXT" && text_seg_start.is_none() {
                     text_seg_start = Some(Addr(vmaddr));
@@ -559,7 +571,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
     if relocatable {
         apply_code_relocations(
             &r,
-            (base, slice_size),
+            (base, slice_size, end),
             wide,
             symtab,
             &raw_sections,
@@ -609,24 +621,37 @@ struct SectionSlot {
     nreloc: u32,
 }
 
-/// Map a relocatable `MH_OBJECT` `nlist` `n_value` to its loaded address.
+/// Map a relocatable `MH_OBJECT` `nlist` `n_value` to its loaded address and
+/// whether it lies strictly inside its own section (as opposed to one past the
+/// end).
 ///
 /// In Mach-O `MH_OBJECT`, `n_value` is a virtual address in the object's
 /// single address space (including the section's header `addr`), not a
 /// section-relative offset.
+fn reloc_section_addr_info(
+    nsect: u8,
+    value: u64,
+    sections: &[Section],
+    raw_sections: &BTreeMap<u64, SectionSlot>,
+) -> Option<(u64, bool)> {
+    let slot = raw_sections.get(&(nsect.checked_sub(1)? as u64))?;
+    let sec = sections.get(slot.obj_idx)?;
+    let offset = value.checked_sub(slot.orig_addr)?;
+    let len = sec.range.len();
+    if offset > len {
+        return None;
+    }
+    let addr = sec.range.start().get().checked_add(offset)?;
+    Some((addr, offset < len))
+}
+
 fn reloc_section_addr(
     nsect: u8,
     value: u64,
     sections: &[Section],
-    raw_sections: &[Option<SectionSlot>],
+    raw_sections: &BTreeMap<u64, SectionSlot>,
 ) -> Option<u64> {
-    let slot = raw_sections.get(nsect.checked_sub(1)? as usize)?.as_ref()?;
-    let sec = sections.get(slot.obj_idx)?;
-    let offset = value.checked_sub(slot.orig_addr)?;
-    if offset > sec.range.len() {
-        return None;
-    }
-    sec.range.start().get().checked_add(offset)
+    reloc_section_addr_info(nsect, value, sections, raw_sections).map(|(addr, _)| addr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,7 +664,7 @@ fn read_symbols(
     stroff: u32,
     strsize: u32,
     relocatable: bool,
-    raw_sections: &[Option<SectionSlot>],
+    raw_sections: &BTreeMap<u64, SectionSlot>,
     obj: &mut Object,
     symbols: &mut Vec<Symbol>,
     imports: &mut Vec<Import>,
@@ -703,23 +728,26 @@ fn read_symbols(
         let external = ntype & N_EXT != 0;
         let undefined = kind_bits == N_UNDF;
 
-        let (addr, invalid_sec_addr) = if undefined {
-            (Addr::ZERO, false)
-        } else if relocatable && kind_bits == N_SECT && nsect > 0 {
-            match reloc_section_addr(nsect, value, &obj.sections, raw_sections) {
-                Some(a) => (Addr(a), false),
+        let (addr, invalid_sec_addr, inside_section) = if undefined {
+            (Addr::ZERO, false, false)
+        } else if relocatable && kind_bits == N_SECT {
+            match reloc_section_addr_info(nsect, value, &obj.sections, raw_sections) {
+                Some((a, inside)) => (Addr(a), false, inside),
                 None => {
                     obj.warnings.push(format!(
                         "symbol {clean} value {value:#x} is outside section {nsect}"
                     ));
-                    (Addr::ZERO, true)
+                    (Addr::ZERO, true, false)
                 }
             }
         } else {
-            (Addr(value), false)
+            (Addr(value), false, true)
         };
 
-        let in_code = !invalid_sec_addr && addr != Addr::ZERO && obj.memory.is_executable(addr);
+        let in_code = !invalid_sec_addr
+            && inside_section
+            && addr != Addr::ZERO
+            && obj.memory.is_executable(addr);
         let kind = if undefined {
             SymbolKind::Undefined
         } else if in_code {
@@ -840,7 +868,7 @@ fn nlist_addr(
     symtab: Option<(u32, u32)>,
     sym_idx: u32,
     sections: &[Section],
-    raw_sections: &[Option<SectionSlot>],
+    raw_sections: &BTreeMap<u64, SectionSlot>,
 ) -> Option<u64> {
     let (symoff, nsyms) = symtab?;
     if sym_idx >= nsyms {
@@ -873,14 +901,14 @@ fn nlist_addr(
 /// rather than given guessed addresses.
 fn apply_code_relocations(
     r: &Reader<'_>,
-    slice: (u64, u64),
+    slice: (u64, u64, u64),
     wide: bool,
     symtab: Option<(u32, u32, u32, u32)>,
-    raw_sections: &[Option<SectionSlot>],
+    raw_sections: &BTreeMap<u64, SectionSlot>,
     obj: &mut Object,
     caps: &Caps,
 ) {
-    let (base, slice_size) = slice;
+    let (base, slice_size, cmds_end_raw) = slice;
     let mut applied: u64 = 0;
     let mut unresolved: u64 = 0;
     let mut unhandled: BTreeMap<u8, u64> = BTreeMap::new();
@@ -891,18 +919,34 @@ fn apply_code_relocations(
         .checked_add(slice_size)
         .map(|end| end.min(r.len() as u64))
         .unwrap_or(r.len() as u64);
+    let cmds_end = cmds_end_raw.min(file_end);
+    let step = if wide { 16u64 } else { 12u64 };
     let symtab_pair = symtab.map(|(symoff, nsyms, _, _)| (symoff, nsyms));
-    let symoff_abs = symtab
-        .filter(|&(_, nsyms, _, _)| nsyms > 0)
-        .and_then(|(symoff, _, _, _)| base.checked_add(symoff as u64));
-    let stroff_abs = symtab
-        .filter(|&(_, _, _, strsize)| strsize > 0)
-        .and_then(|(_, _, stroff, _)| base.checked_add(stroff as u64));
+    let sym_range =
+        symtab
+            .filter(|&(_, nsyms, _, _)| nsyms > 0)
+            .and_then(|(symoff, nsyms, _, _)| {
+                let start = base.checked_add(symoff as u64)?;
+                let end = (nsyms as u64)
+                    .checked_mul(step)
+                    .and_then(|len| start.checked_add(len))
+                    .unwrap_or(file_end)
+                    .min(file_end);
+                (start < file_end).then_some((start, end))
+            });
+    let str_range =
+        symtab
+            .filter(|&(_, _, _, strsize)| strsize > 0)
+            .and_then(|(_, _, stroff, strsize)| {
+                let start = base.checked_add(stroff as u64)?;
+                let end = start
+                    .checked_add(strsize as u64)
+                    .unwrap_or(file_end)
+                    .min(file_end);
+                (start < file_end).then_some((start, end))
+            });
 
-    for (slot_idx, slot) in raw_sections.iter().enumerate() {
-        let Some(slot) = slot.as_ref() else {
-            continue;
-        };
+    for (&slot_key, slot) in raw_sections.iter() {
         let Some(sec) = sections_snap.get(slot.obj_idx) else {
             continue;
         };
@@ -917,47 +961,118 @@ fn apply_code_relocations(
             ));
             continue;
         };
+        if table_base < cmds_end {
+            obj.warnings.push(format!(
+                "{} relocation table at {reloff:#x} overlaps Mach-O header/load commands; ignored",
+                sec.name
+            ));
+            continue;
+        }
+        let table_raw_end = (nreloc as u64)
+            .checked_mul(8)
+            .and_then(|len| table_base.checked_add(len))
+            .unwrap_or(u64::MAX);
         let mut table_end_limit = file_end;
-        if let Some(sym_start) = symoff_abs {
+        if let Some((sym_start, sym_end)) = sym_range {
+            if sym_start < table_base && table_base < sym_end {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} overlaps symbol table; ignored",
+                    sec.name
+                ));
+                continue;
+            }
             if sym_start >= table_base {
                 table_end_limit = table_end_limit.min(sym_start);
             }
         }
-        if let Some(str_start) = stroff_abs {
+        if let Some((str_start, str_end)) = str_range {
+            if str_start < table_base && table_base < str_end {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} overlaps string table; ignored",
+                    sec.name
+                ));
+                continue;
+            }
             if str_start >= table_base {
                 table_end_limit = table_end_limit.min(str_start);
             }
         }
-        let mut shared_table = false;
-        for (other_idx, other) in raw_sections.iter().enumerate() {
-            if other_idx == slot_idx {
+        let mut overlaps_data = false;
+        for data_sec in &sections_snap {
+            if data_sec.file_size == 0 {
                 continue;
             }
-            let Some(other) = other.as_ref() else {
-                continue;
-            };
-            if other.nreloc == 0 {
+            let sec_start = data_sec.file_offset;
+            let sec_end = sec_start.saturating_add(data_sec.file_size).min(file_end);
+            if sec_start >= sec_end {
                 continue;
             }
-            if let Some(other_base) = base.checked_add(other.reloff as u64) {
-                if other_base == table_base {
-                    let other_name = sections_snap
-                        .get(other.obj_idx)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("another section");
-                    obj.warnings.push(format!(
-                        "{} relocation table at {reloff:#x} shares its offset with {other_name}; ignored",
-                        sec.name
-                    ));
-                    shared_table = true;
-                    break;
-                }
-                if other_base > table_base {
-                    table_end_limit = table_end_limit.min(other_base);
-                }
+            if sec_start < table_base && table_base < sec_end {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} overlaps section {} data; ignored",
+                    sec.name, data_sec.name
+                ));
+                overlaps_data = true;
+                break;
+            }
+            if sec_start >= table_base {
+                table_end_limit = table_end_limit.min(sec_start);
             }
         }
-        if shared_table {
+        if overlaps_data {
+            continue;
+        }
+        let mut overlapping_table = false;
+        for (&other_key, other) in raw_sections.iter() {
+            if other_key == slot_key || other.nreloc == 0 {
+                continue;
+            }
+            let Some(other_base) = base.checked_add(other.reloff as u64) else {
+                continue;
+            };
+            let other_name = sections_snap
+                .get(other.obj_idx)
+                .map(|s| s.name.as_str())
+                .unwrap_or("another section");
+            if other_base == table_base {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} shares its offset with {other_name}; ignored",
+                    sec.name
+                ));
+                overlapping_table = true;
+                break;
+            }
+            let other_raw_end = (other.nreloc as u64)
+                .checked_mul(8)
+                .and_then(|len| other_base.checked_add(len))
+                .unwrap_or(u64::MAX);
+            // Any misaligned overlap with the first 8-byte entry of either table
+            // is corrupt even if the other count runs past EOF.
+            let misaligned_overlap = (other_base < table_base
+                && table_base < other_base.saturating_add(8))
+                || (table_base < other_base && other_base < table_base.saturating_add(8));
+            // Reject symmetric aligned overlaps when the earlier table's declared
+            // range fits inside the slice; lying counts past EOF stay clamped below
+            // so a later valid section table still parses cleanly.
+            let aligned_overlap = (other_base < table_base
+                && table_base < other_raw_end
+                && other_raw_end <= file_end)
+                || (table_base < other_base
+                    && other_base < table_raw_end
+                    && table_raw_end <= file_end);
+            if misaligned_overlap || aligned_overlap {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} overlaps {other_name} relocation table at {:#x}; ignored",
+                    sec.name, other.reloff
+                ));
+                overlapping_table = true;
+                break;
+            }
+            if other_base > table_base {
+                table_end_limit = table_end_limit.min(other_base);
+            }
+        }
+        if overlapping_table {
             continue;
         }
         let avail_entries = table_end_limit.saturating_sub(table_base) / 8;
@@ -1108,18 +1223,32 @@ fn apply_code_relocations(
                 }
                 (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
                     // Only patch direct `call rel32` (0xe8), `jmp rel32` (0xe9),
-                    // and `jcc rel32` (0x0f 0x80..=0x8f) displacements.
-                    let is_branch_opcode = (rel_off >= 1
+                    // and `jcc rel32` (0x0f 0x80..=0x8f) displacements. Reject
+                    // `0x66` operand-size overrides (rel16) and `0x0f 0xe8/0xe9`
+                    // (PSUBSB/PSUBSW). Note: stateless lookback cannot distinguish
+                    // an immediate byte (e.g. inside `movabs`) or a preceding
+                    // instruction ending in `0x66` from an opcode prefix.
+                    let is_unprefixed_call_jmp = rel_off >= 1
                         && place
                             .checked_sub(1)
                             .and_then(|p| obj.memory.slice(Addr(p), 1))
-                            .is_some_and(|b| matches!(b, [0xe8] | [0xe9])))
-                        || (rel_off >= 2
+                            .is_some_and(|b| matches!(b, [0xe8] | [0xe9]))
+                        && !(rel_off >= 2
                             && place
                                 .checked_sub(2)
-                                .and_then(|p| obj.memory.slice(Addr(p), 2))
-                                .is_some_and(|b| b[0] == 0x0f && (0x80..=0x8f).contains(&b[1])));
-                    if !is_branch_opcode {
+                                .and_then(|p| obj.memory.slice(Addr(p), 1))
+                                .is_some_and(|p| matches!(p, [0x66] | [0x0f])));
+                    let is_unprefixed_jcc = rel_off >= 2
+                        && place
+                            .checked_sub(2)
+                            .and_then(|p| obj.memory.slice(Addr(p), 2))
+                            .is_some_and(|b| b[0] == 0x0f && (0x80..=0x8f).contains(&b[1]))
+                        && !(rel_off >= 3
+                            && place
+                                .checked_sub(3)
+                                .and_then(|p| obj.memory.slice(Addr(p), 1))
+                                .is_some_and(|p| p == [0x66]));
+                    if !(is_unprefixed_call_jmp || is_unprefixed_jcc) {
                         unresolved += 1;
                         continue;
                     }
