@@ -527,31 +527,73 @@ fn sysreg_names_match_binutils() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    if is_llvm && !wrong.is_empty() {
+    if is_llvm {
         // Canonical sysreg naming oracle is GNU `aarch64-linux-gnu-objdump`
-        // (enforced unconditionally below when `!is_llvm`). LLVM 23+ differs on
-        // write-only register suppression for `mrs`, aliases such as
-        // `TRCEXTINSELR` vs `trcextinselr0`, and newer ARMv9.x names.
-        eprintln!(
-            "skipping GNU-exact sysreg string equality under LLVM oracle ({tool}): \
-             {} of {} names differ (canonical reference is GNU aarch64-linux-gnu-objdump); \
-             first 5: {}",
+        // (enforced unconditionally below when `!is_llvm`). Bound allowed
+        // LLVM-vs-GNU divergences and enforce core architectural registers so a
+        // broken sysreg table can never pass silently under LLVM (Homebrew
+        // LLVM 23.1.3 differs on 540 of 32768; Apple LLVM 21.0.0 on 456).
+        const MAX_LLVM_SYSREG_DIVERGENCES: usize = 540;
+        const CORE_SYSREGS: &[(u32, &str)] = &[
+            (0xc000, "midr_el1"),
+            (0xc005, "mpidr_el1"),
+            (0xc080, "sctlr_el1"),
+            (0xc100, "ttbr0_el1"),
+            (0xc600, "vbar_el1"),
+            (0xda10, "nzcv"),
+            (0xda11, "daif"),
+            (0xda20, "fpcr"),
+            (0xda21, "fpsr"),
+            (0xde82, "tpidr_el0"),
+            (0xdf00, "cntfrq_el0"),
+        ];
+        for &(enc, expected) in CORE_SYSREGS {
+            let ours = aarch64::sysreg_name(enc);
+            assert_eq!(
+                ours, expected,
+                "core sysreg {enc:#06x} name mismatch under LLVM oracle ({tool})"
+            );
+            let idx = encodings
+                .iter()
+                .position(|&e| e == enc)
+                .expect("core sysreg encoding present");
+            let theirs = lines[idx]
+                .text
+                .rsplit("x0, ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            assert_eq!(
+                ours, theirs,
+                "core sysreg {enc:#06x} disagrees with LLVM oracle ({tool})"
+            );
+        }
+        assert!(
+            wrong.len() <= MAX_LLVM_SYSREG_DIVERGENCES,
+            "{} of {} system register names disagree with LLVM oracle ({tool}), exceeding \
+             allowed GNU-vs-LLVM ceiling {MAX_LLVM_SYSREG_DIVERGENCES}; first 5: {}",
             wrong.len(),
             encodings.len(),
             wrong.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
         );
+        if !wrong.is_empty() {
+            eprintln!(
+                "skipping GNU-exact sysreg string equality under LLVM oracle ({tool}): \
+                 {} of {} names differ (within ceiling {MAX_LLVM_SYSREG_DIVERGENCES}; \
+                 canonical reference is GNU aarch64-linux-gnu-objdump); first 5: {}",
+                wrong.len(),
+                encodings.len(),
+                wrong.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
         return;
     }
     assert!(
         wrong.is_empty(),
-        "{} of {} system register names disagree{}\nfirst 20:\n{}",
+        "{} of {} system register names disagree\nfirst 20:\n{}",
         wrong.len(),
         encodings.len(),
-        if is_llvm {
-            format!(" (oracle: {tool}; canonical reference is GNU aarch64-linux-gnu-objdump)")
-        } else {
-            String::new()
-        },
         wrong
             .iter()
             .take(20)

@@ -549,6 +549,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
         warnings,
     };
 
+    let mut x86_sym_offsets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     if let Some((symoff, nsyms, stroff, strsize)) = symtab {
         read_symbols(
             &r,
@@ -559,7 +560,9 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
             stroff,
             strsize,
             relocatable,
+            total_sections,
             &raw_sections,
+            &mut x86_sym_offsets,
             &mut obj,
             &mut symbols,
             &mut imports,
@@ -574,7 +577,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Res
             (base, slice_size, end),
             wide,
             symtab,
-            &raw_sections,
+            (&raw_sections, &x86_sym_offsets),
             &mut obj,
             caps,
         );
@@ -664,7 +667,9 @@ fn read_symbols(
     stroff: u32,
     strsize: u32,
     relocatable: bool,
+    total_sections: u64,
     raw_sections: &BTreeMap<u64, SectionSlot>,
+    x86_sym_offsets: &mut BTreeMap<u64, Vec<u64>>,
     obj: &mut Object,
     symbols: &mut Vec<Symbol>,
     imports: &mut Vec<Import>,
@@ -730,19 +735,40 @@ fn read_symbols(
 
         let (addr, invalid_sec_addr, inside_section) = if undefined {
             (Addr::ZERO, false, false)
-        } else if relocatable && kind_bits == N_SECT {
-            match reloc_section_addr_info(nsect, value, &obj.sections, raw_sections) {
-                Some((a, inside)) => (Addr(a), false, inside),
-                None => {
-                    obj.warnings.push(format!(
-                        "symbol {clean} value {value:#x} is outside section {nsect}"
-                    ));
-                    (Addr::ZERO, true, false)
+        } else if kind_bits == N_SECT {
+            if relocatable {
+                match reloc_section_addr_info(nsect, value, &obj.sections, raw_sections) {
+                    Some((a, inside)) => (Addr(a), false, inside),
+                    None => {
+                        obj.warnings.push(format!(
+                            "symbol {clean} value {value:#x} is outside section {nsect}"
+                        ));
+                        (Addr::ZERO, true, false)
+                    }
                 }
+            } else if nsect == 0 || (nsect as u64) > total_sections {
+                obj.warnings.push(format!(
+                    "symbol {clean} value {value:#x} is outside section {nsect}"
+                ));
+                (Addr::ZERO, true, false)
+            } else {
+                (Addr(value), false, true)
             }
         } else {
             (Addr(value), false, true)
         };
+
+        if relocatable
+            && obj.arch == Arch::X86_64
+            && kind_bits == N_SECT
+            && !invalid_sec_addr
+            && inside_section
+            && let Some(slot_key) = nsect.checked_sub(1).map(|k| k as u64)
+            && let Some(slot) = raw_sections.get(&slot_key)
+            && let Some(off) = value.checked_sub(slot.orig_addr)
+        {
+            x86_sym_offsets.entry(slot_key).or_default().push(off);
+        }
 
         let in_code = !invalid_sec_addr
             && inside_section
@@ -762,7 +788,7 @@ fn read_symbols(
                 library: None,
                 thunk: None,
             });
-        } else if external && kind_bits == N_SECT && !invalid_sec_addr {
+        } else if external && kind_bits == N_SECT && !invalid_sec_addr && inside_section {
             exports.push(Export {
                 name: clean.clone(),
                 addr,
@@ -894,6 +920,339 @@ fn nlist_addr(
     }
 }
 
+struct RelocTableInterval<'a> {
+    slot_key: u64,
+    base: u64,
+    raw_end: u64,
+    reloff: u32,
+    name: &'a str,
+}
+
+struct X86Step {
+    len: usize,
+    branch_rel32_off: Option<usize>,
+}
+
+fn skip_x86_64_modrm(bytes: &[u8], mut p: usize) -> Option<(usize, u8)> {
+    let modrm = *bytes.get(p)?;
+    p += 1;
+    let m = modrm >> 6;
+    let reg = (modrm >> 3) & 7;
+    let rm = modrm & 7;
+    if m == 3 {
+        return Some((p, reg));
+    }
+    if rm == 4 {
+        let sib = *bytes.get(p)?;
+        p += 1;
+        if m == 0 && (sib & 7) == 5 {
+            let end = p.checked_add(4)?;
+            return (end <= bytes.len()).then_some((end, reg));
+        }
+    } else if m == 0 && rm == 5 {
+        let end = p.checked_add(4)?;
+        return (end <= bytes.len()).then_some((end, reg));
+    }
+    let disp = match m {
+        0 => 0usize,
+        1 => 1,
+        2 => 4,
+        _ => return None,
+    };
+    let end = p.checked_add(disp)?;
+    (end <= bytes.len()).then_some((end, reg))
+}
+
+fn finish_x86_64_step(
+    bytes: &[u8],
+    end: usize,
+    branch_rel32_off: Option<usize>,
+) -> Option<X86Step> {
+    if end == 0 || end > 15 || end > bytes.len() {
+        return None;
+    }
+    Some(X86Step {
+        len: end,
+        branch_rel32_off,
+    })
+}
+
+fn vex_evex_imm_len(map: u8, op: u8) -> Option<(bool, usize)> {
+    match map {
+        1 => {
+            if op == 0x77 {
+                Some((false, 0))
+            } else if matches!(op, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6) {
+                Some((true, 1))
+            } else {
+                Some((true, 0))
+            }
+        }
+        2 => Some((true, 0)),
+        3 => Some((true, 1)),
+        _ => None,
+    }
+}
+
+/// Minimal 64-bit x86 instruction-length step for verifying direct branch
+/// relocations at real instruction boundaries. Rejects `0x66` operand-size
+/// overrides on `call`/`jmp`/`jcc` and distinguishes immediate bytes (such as
+/// `pushq $0x66; callq _target`) from opcode prefixes.
+fn decode_x86_64_step(bytes: &[u8]) -> Option<X86Step> {
+    let first = *bytes.first()?;
+    if matches!(first, 0xc4 | 0xc5 | 0x62) {
+        let (p, map) = match first {
+            0xc5 => (2usize, 1u8),
+            0xc4 => (3usize, *bytes.get(1)? & 0x1f),
+            _ => (4usize, *bytes.get(1)? & 0x07),
+        };
+        let op = *bytes.get(p)?;
+        let (has_modrm, imm) = vex_evex_imm_len(map, op)?;
+        let mut cur = p + 1;
+        if has_modrm {
+            cur = skip_x86_64_modrm(bytes, cur)?.0;
+        }
+        return finish_x86_64_step(bytes, cur.checked_add(imm)?, None);
+    }
+
+    let mut pos = 0usize;
+    let mut opsize = false;
+    let mut addrsize = false;
+    while pos < bytes.len() && pos < 15 {
+        match bytes[pos] {
+            0x66 => opsize = true,
+            0x67 => addrsize = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3 => {}
+            _ => break,
+        }
+        pos += 1;
+    }
+    let mut rex_w = false;
+    if let Some(&b) = bytes.get(pos)
+        && (0x40..=0x4f).contains(&b)
+    {
+        rex_w = (b & 0x08) != 0;
+        pos += 1;
+    }
+    let op = *bytes.get(pos)?;
+    pos += 1;
+
+    let imm16_32 = if opsize && !rex_w { 2usize } else { 4usize };
+    if op == 0x0f {
+        let op2 = *bytes.get(pos)?;
+        pos += 1;
+        if op2 == 0x38 {
+            let _op3 = *bytes.get(pos)?;
+            pos += 1;
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            return finish_x86_64_step(bytes, end, None);
+        }
+        if op2 == 0x3a {
+            let _op3 = *bytes.get(pos)?;
+            pos += 1;
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            return finish_x86_64_step(bytes, end.checked_add(1)?, None);
+        }
+        return match op2 {
+            0x80..=0x8f => {
+                let imm = if opsize { 2usize } else { 4usize };
+                let branch = (!opsize).then_some(pos);
+                finish_x86_64_step(bytes, pos.checked_add(imm)?, branch)
+            }
+            0x05..=0x09
+            | 0x0b
+            | 0x0e
+            | 0x30..=0x35
+            | 0x37
+            | 0x77
+            | 0xa0..=0xa2
+            | 0xa8..=0xaa
+            | 0xc8..=0xcf => finish_x86_64_step(bytes, pos, None),
+            0x04 | 0x0a | 0x0c | 0x36 | 0x39 | 0x3b..=0x3f | 0x7a | 0x7b | 0xa6 | 0xa7 => None,
+            0x0f | 0x70..=0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4..=0xc6 => {
+                let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                finish_x86_64_step(bytes, end.checked_add(1)?, None)
+            }
+            _ => {
+                let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+                finish_x86_64_step(bytes, end, None)
+            }
+        };
+    }
+
+    match op {
+        0xe8 | 0xe9 => {
+            let imm = if opsize { 2usize } else { 4usize };
+            let branch = (!opsize).then_some(pos);
+            finish_x86_64_step(bytes, pos.checked_add(imm)?, branch)
+        }
+        0x00..=0x03
+        | 0x08..=0x0b
+        | 0x10..=0x13
+        | 0x18..=0x1b
+        | 0x20..=0x23
+        | 0x28..=0x2b
+        | 0x30..=0x33
+        | 0x38..=0x3b
+        | 0x63
+        | 0x84..=0x8f
+        | 0xd0..=0xd3
+        | 0xd8..=0xdf
+        | 0xfe
+        | 0xff => {
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end, None)
+        }
+        0x04
+        | 0x0c
+        | 0x14
+        | 0x1c
+        | 0x24
+        | 0x2c
+        | 0x34
+        | 0x3c
+        | 0x6a
+        | 0x70..=0x7f
+        | 0xa8
+        | 0xb0..=0xb7
+        | 0xcd
+        | 0xe0..=0xe7
+        | 0xeb => finish_x86_64_step(bytes, pos.checked_add(1)?, None),
+        0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0x68 | 0xa9 => {
+            finish_x86_64_step(bytes, pos.checked_add(imm16_32)?, None)
+        }
+        0x50..=0x5f
+        | 0x6c..=0x6f
+        | 0x90..=0x99
+        | 0x9b..=0x9f
+        | 0xa4..=0xa7
+        | 0xaa..=0xaf
+        | 0xc3
+        | 0xc9
+        | 0xcb
+        | 0xcc
+        | 0xce
+        | 0xcf
+        | 0xd7
+        | 0xec..=0xef
+        | 0xf1
+        | 0xf4
+        | 0xf5
+        | 0xf8..=0xfd => finish_x86_64_step(bytes, pos, None),
+        0x69 => {
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end.checked_add(imm16_32)?, None)
+        }
+        0x6b | 0x80 | 0x83 | 0xc0 | 0xc1 | 0xc6 => {
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end.checked_add(1)?, None)
+        }
+        0x81 | 0xc7 => {
+            let (end, _) = skip_x86_64_modrm(bytes, pos)?;
+            finish_x86_64_step(bytes, end.checked_add(imm16_32)?, None)
+        }
+        0xa0..=0xa3 => {
+            let moffs = if addrsize { 4usize } else { 8usize };
+            finish_x86_64_step(bytes, pos.checked_add(moffs)?, None)
+        }
+        0xb8..=0xbf => {
+            let imm = if rex_w {
+                8usize
+            } else if opsize {
+                2
+            } else {
+                4
+            };
+            finish_x86_64_step(bytes, pos.checked_add(imm)?, None)
+        }
+        0xc2 | 0xca => finish_x86_64_step(bytes, pos.checked_add(2)?, None),
+        0xc8 => finish_x86_64_step(bytes, pos.checked_add(3)?, None),
+        0xf6 => {
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            let imm = usize::from(reg <= 1);
+            finish_x86_64_step(bytes, end.checked_add(imm)?, None)
+        }
+        0xf7 => {
+            let (end, reg) = skip_x86_64_modrm(bytes, pos)?;
+            let imm = if reg <= 1 { imm16_32 } else { 0 };
+            finish_x86_64_step(bytes, end.checked_add(imm)?, None)
+        }
+        _ => None,
+    }
+}
+
+/// Validate a sorted slice of `X86_64_RELOC_BRANCH` displacement offsets in one
+/// forward pass per symbol-bounded code run (`O(sec_len + R)`).
+fn validate_x86_64_branch_rel32(
+    sec_bytes: &[u8],
+    start_offsets: &[u64],
+    sorted_rel_offs: &[u64],
+) -> Vec<bool> {
+    let mut results = Vec::with_capacity(sorted_rel_offs.len());
+    let mut sym_idx = 0usize;
+    let mut cursor = 0usize;
+    let mut broken = false;
+    let mut last_insn: Option<(usize, usize, Option<usize>)> = None;
+
+    for &rel_off_u64 in sorted_rel_offs {
+        let Ok(rel_off) = usize::try_from(rel_off_u64) else {
+            results.push(false);
+            continue;
+        };
+        let prev_sym_idx = sym_idx;
+        while start_offsets
+            .get(sym_idx + 1)
+            .is_some_and(|&s| s <= rel_off_u64)
+        {
+            sym_idx += 1;
+        }
+        let seg_start = start_offsets
+            .get(sym_idx)
+            .and_then(|&s| usize::try_from(s).ok())
+            .unwrap_or(0);
+        if sym_idx != prev_sym_idx && seg_start >= cursor {
+            cursor = seg_start;
+            broken = false;
+            last_insn = None;
+        }
+        if let Some((ins_start, ins_end, branch_off)) = last_insn
+            && ins_start <= rel_off
+            && rel_off < ins_end
+        {
+            results.push(branch_off == Some(rel_off - ins_start));
+            continue;
+        }
+        if broken || cursor > rel_off {
+            results.push(false);
+            continue;
+        }
+        let mut ok = false;
+        while cursor <= rel_off {
+            let Some(step) = decode_x86_64_step(&sec_bytes[cursor..]) else {
+                broken = true;
+                break;
+            };
+            let ins_start = cursor;
+            let ins_end = cursor + step.len;
+            cursor = ins_end;
+            last_insn = Some((ins_start, ins_end, step.branch_rel32_off));
+            if rel_off < ins_end {
+                ok = step.branch_rel32_off == Some(rel_off - ins_start);
+                break;
+            }
+        }
+        results.push(ok);
+    }
+    results
+}
+
+struct PendingX86Branch {
+    rel_off: u64,
+    place: u64,
+    existing: [u8; 4],
+    r_symbolnum: u32,
+}
+
 /// Apply direct branch relocations in an `MH_OBJECT` so intra-object calls
 /// target the defined symbol instead of pointing back at themselves.
 ///
@@ -904,10 +1263,11 @@ fn apply_code_relocations(
     slice: (u64, u64, u64),
     wide: bool,
     symtab: Option<(u32, u32, u32, u32)>,
-    raw_sections: &BTreeMap<u64, SectionSlot>,
+    reloc_sections: (&BTreeMap<u64, SectionSlot>, &BTreeMap<u64, Vec<u64>>),
     obj: &mut Object,
     caps: &Caps,
 ) {
+    let (raw_sections, x86_sym_offsets) = reloc_sections;
     let (base, slice_size, cmds_end_raw) = slice;
     let mut applied: u64 = 0;
     let mut unresolved: u64 = 0;
@@ -945,6 +1305,65 @@ fn apply_code_relocations(
                     .min(file_end);
                 (start < file_end).then_some((start, end))
             });
+
+    // Pre-sort section data ranges and relocation table intervals once so
+    // overlap detection and clamping run in O(S log S) instead of O(S^2).
+    let mut data_ranges: Vec<(u64, u64, usize)> = sections_snap
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, data_sec)| {
+            if data_sec.file_size == 0 {
+                return None;
+            }
+            let sec_start = data_sec.file_offset;
+            let sec_end = sec_start.saturating_add(data_sec.file_size).min(file_end);
+            (sec_start < sec_end).then_some((sec_start, sec_end, idx))
+        })
+        .collect();
+    data_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut data_prefix_max: Vec<(u64, usize)> = Vec::with_capacity(data_ranges.len());
+    for &(_, sec_end, idx) in &data_ranges {
+        let best = match data_prefix_max.last().copied() {
+            Some((prev_end, prev_idx)) if prev_end >= sec_end => (prev_end, prev_idx),
+            _ => (sec_end, idx),
+        };
+        data_prefix_max.push(best);
+    }
+
+    let mut reloc_tables: Vec<RelocTableInterval<'_>> = raw_sections
+        .iter()
+        .filter_map(|(&slot_key, slot)| {
+            if slot.nreloc == 0 {
+                return None;
+            }
+            let table_base = base.checked_add(slot.reloff as u64)?;
+            let raw_end = (slot.nreloc as u64)
+                .checked_mul(8)
+                .and_then(|len| table_base.checked_add(len))
+                .unwrap_or(u64::MAX);
+            let name = sections_snap
+                .get(slot.obj_idx)
+                .map(|s| s.name.as_str())
+                .unwrap_or("another section");
+            Some(RelocTableInterval {
+                slot_key,
+                base: table_base,
+                raw_end,
+                reloff: slot.reloff,
+                name,
+            })
+        })
+        .collect();
+    reloc_tables.sort_unstable_by_key(|t| (t.base, t.slot_key));
+    let mut reloc_prefix_max_valid_end: Vec<(u64, usize)> = Vec::with_capacity(reloc_tables.len());
+    for (idx, t) in reloc_tables.iter().enumerate() {
+        let valid_end = if t.raw_end <= file_end { t.raw_end } else { 0 };
+        let best = match reloc_prefix_max_valid_end.last().copied() {
+            Some((prev_end, prev_idx)) if prev_end >= valid_end => (prev_end, prev_idx),
+            _ => (valid_end, idx),
+        };
+        reloc_prefix_max_valid_end.push(best);
+    }
 
     for (&slot_key, slot) in raw_sections.iter() {
         let Some(sec) = sections_snap.get(slot.obj_idx) else {
@@ -997,83 +1416,67 @@ fn apply_code_relocations(
                 table_end_limit = table_end_limit.min(str_start);
             }
         }
-        let mut overlaps_data = false;
-        for data_sec in &sections_snap {
-            if data_sec.file_size == 0 {
-                continue;
-            }
-            let sec_start = data_sec.file_offset;
-            let sec_end = sec_start.saturating_add(data_sec.file_size).min(file_end);
-            if sec_start >= sec_end {
-                continue;
-            }
-            if sec_start < table_base && table_base < sec_end {
+        let data_idx = data_ranges.partition_point(|&(start, _, _)| start < table_base);
+        if data_idx > 0 {
+            let (max_end, ov_idx) = data_prefix_max[data_idx - 1];
+            if max_end > table_base {
                 obj.warnings.push(format!(
                     "{} relocation table at {reloff:#x} overlaps section {} data; ignored",
-                    sec.name, data_sec.name
+                    sec.name, sections_snap[ov_idx].name
                 ));
-                overlaps_data = true;
-                break;
-            }
-            if sec_start >= table_base {
-                table_end_limit = table_end_limit.min(sec_start);
+                continue;
             }
         }
-        if overlaps_data {
+        if let Some(&(next_sec_start, _, _)) = data_ranges.get(data_idx) {
+            table_end_limit = table_end_limit.min(next_sec_start);
+        }
+
+        let lo = reloc_tables.partition_point(|t| t.base < table_base);
+        let hi = reloc_tables.partition_point(|t| t.base <= table_base);
+        if hi - lo >= 2
+            && let Some(other) = reloc_tables[lo..hi].iter().find(|t| t.slot_key != slot_key)
+        {
+            obj.warnings.push(format!(
+                "{} relocation table at {reloff:#x} shares its offset with {}; ignored",
+                sec.name, other.name
+            ));
             continue;
         }
-        let mut overlapping_table = false;
-        for (&other_key, other) in raw_sections.iter() {
-            if other_key == slot_key || other.nreloc == 0 {
-                continue;
-            }
-            let Some(other_base) = base.checked_add(other.reloff as u64) else {
-                continue;
-            };
-            let other_name = sections_snap
-                .get(other.obj_idx)
-                .map(|s| s.name.as_str())
-                .unwrap_or("another section");
-            if other_base == table_base {
+        // Any misaligned overlap with the first 8-byte entry of either table
+        // is corrupt even if the other count runs past EOF.
+        if lo > 0 {
+            let prev = &reloc_tables[lo - 1];
+            if table_base < prev.base.saturating_add(8) {
                 obj.warnings.push(format!(
-                    "{} relocation table at {reloff:#x} shares its offset with {other_name}; ignored",
-                    sec.name
+                    "{} relocation table at {reloff:#x} overlaps {} relocation table at {:#x}; ignored",
+                    sec.name, prev.name, prev.reloff
                 ));
-                overlapping_table = true;
-                break;
+                continue;
             }
-            let other_raw_end = (other.nreloc as u64)
-                .checked_mul(8)
-                .and_then(|len| other_base.checked_add(len))
-                .unwrap_or(u64::MAX);
-            // Any misaligned overlap with the first 8-byte entry of either table
-            // is corrupt even if the other count runs past EOF.
-            let misaligned_overlap = (other_base < table_base
-                && table_base < other_base.saturating_add(8))
-                || (table_base < other_base && other_base < table_base.saturating_add(8));
             // Reject symmetric aligned overlaps when the earlier table's declared
             // range fits inside the slice; lying counts past EOF stay clamped below
             // so a later valid section table still parses cleanly.
-            let aligned_overlap = (other_base < table_base
-                && table_base < other_raw_end
-                && other_raw_end <= file_end)
-                || (table_base < other_base
-                    && other_base < table_raw_end
-                    && table_raw_end <= file_end);
-            if misaligned_overlap || aligned_overlap {
+            let (max_valid_end, ov_rt_idx) = reloc_prefix_max_valid_end[lo - 1];
+            if max_valid_end > table_base {
+                let ov = &reloc_tables[ov_rt_idx];
                 obj.warnings.push(format!(
-                    "{} relocation table at {reloff:#x} overlaps {other_name} relocation table at {:#x}; ignored",
-                    sec.name, other.reloff
+                    "{} relocation table at {reloff:#x} overlaps {} relocation table at {:#x}; ignored",
+                    sec.name, ov.name, ov.reloff
                 ));
-                overlapping_table = true;
-                break;
-            }
-            if other_base > table_base {
-                table_end_limit = table_end_limit.min(other_base);
+                continue;
             }
         }
-        if overlapping_table {
-            continue;
+        if let Some(next) = reloc_tables.get(hi) {
+            let misaligned_after = next.base < table_base.saturating_add(8);
+            let aligned_after = next.base < table_raw_end && table_raw_end <= file_end;
+            if misaligned_after || aligned_after {
+                obj.warnings.push(format!(
+                    "{} relocation table at {reloff:#x} overlaps {} relocation table at {:#x}; ignored",
+                    sec.name, next.name, next.reloff
+                ));
+                continue;
+            }
+            table_end_limit = table_end_limit.min(next.base);
         }
         let avail_entries = table_end_limit.saturating_sub(table_base) / 8;
         let readable = (nreloc as u64).min(avail_entries);
@@ -1095,6 +1498,7 @@ fn apply_code_relocations(
             }
         }
         let mut pending_addend: Option<(u32, i64)> = None;
+        let mut pending_x86_branches: Vec<PendingX86Branch> = Vec::new();
 
         for i in 0..count {
             seen += 1;
@@ -1222,66 +1626,65 @@ fn apply_code_relocations(
                     ));
                 }
                 (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
-                    // Only patch direct `call rel32` (0xe8), `jmp rel32` (0xe9),
-                    // and `jcc rel32` (0x0f 0x80..=0x8f) displacements. Reject
-                    // `0x66` operand-size overrides (rel16) and `0x0f 0xe8/0xe9`
-                    // (PSUBSB/PSUBSW). Note: stateless lookback cannot distinguish
-                    // an immediate byte (e.g. inside `movabs`) or a preceding
-                    // instruction ending in `0x66` from an opcode prefix.
-                    let is_unprefixed_call_jmp = rel_off >= 1
-                        && place
-                            .checked_sub(1)
-                            .and_then(|p| obj.memory.slice(Addr(p), 1))
-                            .is_some_and(|b| matches!(b, [0xe8] | [0xe9]))
-                        && !(rel_off >= 2
-                            && place
-                                .checked_sub(2)
-                                .and_then(|p| obj.memory.slice(Addr(p), 1))
-                                .is_some_and(|p| matches!(p, [0x66] | [0x0f])));
-                    let is_unprefixed_jcc = rel_off >= 2
-                        && place
-                            .checked_sub(2)
-                            .and_then(|p| obj.memory.slice(Addr(p), 2))
-                            .is_some_and(|b| b[0] == 0x0f && (0x80..=0x8f).contains(&b[1]))
-                        && !(rel_off >= 3
-                            && place
-                                .checked_sub(3)
-                                .and_then(|p| obj.memory.slice(Addr(p), 1))
-                                .is_some_and(|p| p == [0x66]));
-                    if !(is_unprefixed_call_jmp || is_unprefixed_jcc) {
-                        unresolved += 1;
-                        continue;
-                    }
-                    let Some(sym_addr) = nlist_addr(
-                        r,
-                        base,
-                        wide,
-                        symtab_pair,
+                    pending_x86_branches.push(PendingX86Branch {
+                        rel_off,
+                        place,
+                        existing,
                         r_symbolnum,
-                        &sections_snap,
-                        raw_sections,
-                    ) else {
-                        unresolved += 1;
-                        continue;
-                    };
-                    let implicit = i32::from_le_bytes(existing) as i128;
-                    let target = (sym_addr as i128) + implicit + (addend as i128);
-                    if !(0..=u64::MAX as i128).contains(&target) {
-                        unresolved += 1;
-                        continue;
-                    }
-                    let rel = target - ((place as i128) + 4);
-                    let Ok(disp) = i32::try_from(rel) else {
-                        unresolved += 1;
-                        continue;
-                    };
-                    patches.push((Addr(place), disp.to_le_bytes().to_vec()));
+                    });
                 }
                 _ => *unhandled.entry(r_type).or_default() += 1,
             }
         }
         if pending_addend.is_some() {
             unresolved += 1;
+        }
+        if !pending_x86_branches.is_empty() {
+            let Some(sec_bytes) = obj.memory.slice(sec.range.start(), sec.range.len()) else {
+                unresolved += pending_x86_branches.len() as u64;
+                continue;
+            };
+            pending_x86_branches.sort_unstable_by_key(|b| b.rel_off);
+            let mut starts: Vec<u64> =
+                Vec::with_capacity(1 + x86_sym_offsets.get(&slot_key).map_or(0, Vec::len));
+            starts.push(0);
+            if let Some(offs) = x86_sym_offsets.get(&slot_key) {
+                starts.extend(offs.iter().copied());
+            }
+            starts.sort_unstable();
+            starts.dedup();
+            let rel_offs: Vec<u64> = pending_x86_branches.iter().map(|b| b.rel_off).collect();
+            let valid = validate_x86_64_branch_rel32(sec_bytes, &starts, &rel_offs);
+            for (branch, is_valid) in pending_x86_branches.into_iter().zip(valid) {
+                if !is_valid {
+                    unresolved += 1;
+                    continue;
+                }
+                let Some(sym_addr) = nlist_addr(
+                    r,
+                    base,
+                    wide,
+                    symtab_pair,
+                    branch.r_symbolnum,
+                    &sections_snap,
+                    raw_sections,
+                ) else {
+                    unresolved += 1;
+                    continue;
+                };
+                let implicit = i32::from_le_bytes(branch.existing) as i128;
+                let target = (sym_addr as i128) + implicit;
+                if !(0..=u64::MAX as i128).contains(&target) {
+                    unresolved += 1;
+                    continue;
+                }
+                let rel = target - ((branch.place as i128) + 4);
+                let Ok(disp) = i32::try_from(rel) else {
+                    unresolved += 1;
+                    continue;
+                };
+                patches.push((Addr(branch.place), disp.to_le_bytes().to_vec()));
+            }
         }
     }
 

@@ -1695,7 +1695,7 @@ fn x86_64_branch_reloc_checks_opcode() {
         0x66u8, 0xe8, 0x00, 0x00, 0x00, 0x00, // 0x00: 66 e8 (rel_off=2)
         0x66, 0xe9, 0x00, 0x00, 0x00, 0x00, // 0x06: 66 e9 (rel_off=8)
         0x66, 0x0f, 0x80, 0x00, 0x00, 0x00, 0x00, // 0x0c: 66 0f 80 (rel_off=15)
-        0x0f, 0xe8, 0x00, 0x00, 0x00, 0x00, // 0x13: psubsb (rel_off=21)
+        0x0f, 0xe8, 0x00, 0x90, 0x90, 0x90, // 0x13: psubsb + 3x nop (rel_off=21)
         0x0f, 0xe9, 0x00, 0x00, 0x00, 0x00, // 0x19: psubsw (rel_off=27)
     ];
     let bad_prefixed = build_multisection_object(
@@ -2138,6 +2138,11 @@ fn reloc_section_end_label_allows_negative_addend_without_function_hint() {
             "{name} poisoned function_hints: {:?}",
             obj.function_hints
         );
+        assert!(
+            !obj.exports.iter().any(|e| e.name == name),
+            "{name} poisoned exports: {:?}",
+            obj.exports
+        );
     }
     assert!(
         obj.function_hints
@@ -2148,4 +2153,378 @@ fn reloc_section_end_label_allows_negative_addend_without_function_hint() {
     );
     // `bl _sec0_end - 4` must still resolve to 0x1_0000_0008 - 4 = 0x1_0000_0004.
     assert_eq!(bl_target(&obj, 0x1_0000_0008), 0x1_0000_0004);
+}
+
+#[test]
+fn x86_64_branch_relocs_follow_instruction_boundaries_and_reject_multiprefix_66() {
+    // Valid calls/branches whose preceding instruction ends in an immediate byte
+    // `0x66` or `0x0f` must still patch cleanly (real clang output regression).
+    let valid_cases: &[(&str, &[u8], u32, u64)] = &[
+        (
+            "push_imm66_call",
+            &[0x6a, 0x66, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xc3],
+            3,
+            7,
+        ),
+        (
+            "push_imm0f_call",
+            &[0x6a, 0x0f, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xc3],
+            3,
+            7,
+        ),
+        (
+            "push_imm66_jo",
+            &[0x6a, 0x66, 0x0f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x58, 0xc3],
+            4,
+            8,
+        ),
+        (
+            "add_imm66_call",
+            &[0x48, 0x83, 0xc7, 0x66, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3],
+            5,
+            9,
+        ),
+        (
+            "mov_imm32_66_call",
+            &[
+                0xb8, 0x00, 0x00, 0x00, 0x66, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3,
+            ],
+            6,
+            10,
+        ),
+        (
+            "movabs_imm64_66_call",
+            &[
+                0x48, 0xb8, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xe8, 0x00, 0x00, 0x00,
+                0x00, 0xc3,
+            ],
+            11,
+            15,
+        ),
+        (
+            "nop66_call",
+            &[0x66, 0x90, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3],
+            3,
+            7,
+        ),
+        (
+            "addr32_call",
+            &[0x67, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3],
+            2,
+            6,
+        ),
+        (
+            "rep_call",
+            &[0xf3, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3],
+            2,
+            6,
+        ),
+        (
+            "rex_w_call",
+            &[0x48, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3],
+            2,
+            6,
+        ),
+    ];
+    for &(label, code, rel_off, insn_end) in valid_cases {
+        let target_off = code.len() as u64;
+        let mut body = code.to_vec();
+        body.push(0xc3); // _target: retq
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: &body,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: target_off,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let patched = obj
+            .memory
+            .slice(Addr(0x1_0000_0000 + rel_off as u64), 4)
+            .unwrap();
+        let disp = i32::from_le_bytes(patched.try_into().unwrap());
+        let resolved = ((0x1_0000_0000 + insn_end) as i64 + disp as i64) as u64;
+        assert_eq!(resolved, 0x1_0000_0000 + target_off, "{label} target");
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.applied")
+                .map(String::as_str),
+            Some("1"),
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.unresolved"),
+            None,
+            "{label} unresolved"
+        );
+    }
+
+    // Any multi-prefix sequence carrying 0x66 (before segment/addrsize/rep/REX
+    // prefixes and call/jmp/jcc) plus standalone psubsb/psubsw must be rejected.
+    let reject_cases: &[(&str, &[u8], u32)] = &[
+        ("66_2e_e8", &[0x66, 0x2e, 0xe8, 0, 0, 0, 0], 3),
+        ("66_67_e8", &[0x66, 0x67, 0xe8, 0, 0, 0, 0], 3),
+        ("66_f2_e8", &[0x66, 0xf2, 0xe8, 0, 0, 0, 0], 3),
+        ("66_f3_e8", &[0x66, 0xf3, 0xe8, 0, 0, 0, 0], 3),
+        ("66_48_e8", &[0x66, 0x48, 0xe8, 0, 0, 0, 0], 3),
+        ("66_40_e8", &[0x66, 0x40, 0xe8, 0, 0, 0, 0], 3),
+        ("66_2e_3e_e8", &[0x66, 0x2e, 0x3e, 0xe8, 0, 0, 0, 0], 4),
+        ("66_2e_0f_80", &[0x66, 0x2e, 0x0f, 0x80, 0, 0, 0, 0], 4),
+        ("66_67_0f_80", &[0x66, 0x67, 0x0f, 0x80, 0, 0, 0, 0], 4),
+        ("66_48_0f_80", &[0x66, 0x48, 0x0f, 0x80, 0, 0, 0, 0], 4),
+        ("66_3e_0f_80", &[0x66, 0x3e, 0x0f, 0x80, 0, 0, 0, 0], 4),
+        ("66_f3_0f_80", &[0x66, 0xf3, 0x0f, 0x80, 0, 0, 0, 0], 4),
+        ("psubsb_at_0", &[0x0f, 0xe8, 0x00, 0x00, 0x00, 0x00], 2),
+        ("psubsw_at_0", &[0x0f, 0xe9, 0x00, 0x00, 0x00, 0x00], 2),
+    ];
+    for &(label, code, rel_off) in reject_cases {
+        let data = build_multisection_object(
+            0x0100_0007,
+            &[SynthSection {
+                seg: "__TEXT",
+                sect: "__text",
+                addr: 0x0,
+                size_override: None,
+                align: 0,
+                flags: 0x8000_0400,
+                body: code,
+                relocs: &[(rel_off, 0, true, 2, true, 2)],
+                extra_nreloc: 0,
+                reloff_override: None,
+            }],
+            &[SynthSym {
+                name: "_target",
+                ntype: 0x0f,
+                nsect: 1,
+                nvalue: 0x0,
+            }],
+        );
+        let obj = load(&data, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            obj.memory.slice(Addr(0x1_0000_0000), code.len() as u64),
+            Some(code),
+            "{label} bytes mutated"
+        );
+        assert_eq!(
+            obj.metadata.get("macho.relocations.applied"),
+            None,
+            "{label} applied"
+        );
+        assert_eq!(
+            obj.metadata
+                .get("macho.relocations.unresolved")
+                .map(String::as_str),
+            Some("1"),
+            "{label} unresolved"
+        );
+    }
+}
+
+#[test]
+fn non_relocatable_macho_rejects_nsect_zero_and_oob() {
+    for (label, filetype) in [("exe", 2u32), ("dylib", 6u32)] {
+        let header_size = 32usize;
+        let seg_cmd_size = 72usize + 80usize;
+        let sym_cmd_size = 24usize;
+        let sizeofcmds = seg_cmd_size + sym_cmd_size;
+        let text_off = header_size + sizeofcmds;
+        let text_body = 0xd65f_03c0u32.to_le_bytes();
+        let symoff = text_off + text_body.len();
+        let mut strtab = vec![0u8];
+        let bad0_name = format!("_bad0_{label}");
+        let bad9_name = format!("_bad9_{label}");
+        let good_name = format!("_good_{label}");
+        let mut strx = Vec::new();
+        for name in [&bad0_name, &bad9_name, &good_name] {
+            strx.push(strtab.len() as u32);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+        let stroff = symoff + 3 * 16;
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        b.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&filetype.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        b.extend_from_slice(&0x19u32.to_le_bytes());
+        b.extend_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+        push_fixed16(&mut b, "__TEXT");
+        b.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        b.extend_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&(text_off as u64).to_le_bytes());
+        b.extend_from_slice(&(text_body.len() as u64).to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        push_fixed16(&mut b, "__text");
+        push_fixed16(&mut b, "__TEXT");
+        b.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        b.extend_from_slice(&(text_body.len() as u64).to_le_bytes());
+        b.extend_from_slice(&(text_off as u32).to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0x8000_0400u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        b.extend_from_slice(&0x2u32.to_le_bytes());
+        b.extend_from_slice(&(sym_cmd_size as u32).to_le_bytes());
+        b.extend_from_slice(&(symoff as u32).to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(stroff as u32).to_le_bytes());
+        b.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+
+        b.extend_from_slice(&text_body);
+        push_nlist64(&mut b, strx[0], 0x0f, 0, 0x1_0000_0000); // NO_SECT
+        push_nlist64(&mut b, strx[1], 0x0f, 9, 0x1_0000_0000); // out of range
+        push_nlist64(&mut b, strx[2], 0x0f, 1, 0x1_0000_0000); // valid
+        b.extend_from_slice(&strtab);
+
+        let obj = load(&b, &LoadOptions::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        for (bad_short, bad_nsect) in [
+            (format!("bad0_{label}"), 0u8),
+            (format!("bad9_{label}"), 9u8),
+        ] {
+            let s = obj.symbols.iter().find(|s| s.name == bad_short).unwrap();
+            assert_eq!(s.addr, Addr::ZERO, "{bad_short}");
+            assert_eq!(s.kind, SymbolKind::Object, "{bad_short}");
+            assert!(
+                !obj.exports.iter().any(|e| e.name == bad_short),
+                "{bad_short} in exports: {:?}",
+                obj.exports
+            );
+            assert!(
+                !obj.function_hints
+                    .iter()
+                    .any(|h| h.name.as_deref() == Some(bad_short.as_str())),
+                "{bad_short} in hints: {:?}",
+                obj.function_hints
+            );
+            assert!(
+                obj.warnings.iter().any(|w| {
+                    w.contains(&bad_short) && w.contains(&format!("outside section {bad_nsect}"))
+                }),
+                "missing warning for {bad_short}: {:?}",
+                obj.warnings
+            );
+        }
+        let good_short = format!("good_{label}");
+        assert!(obj.exports.iter().any(|e| e.name == good_short));
+        assert!(
+            obj.function_hints.iter().any(|h| {
+                h.name.as_deref() == Some(good_short.as_str()) && h.addr == Addr(0x1_0000_0000)
+            }),
+            "good missing or shadowed: {:?}",
+            obj.function_hints
+        );
+    }
+}
+
+#[test]
+fn many_sections_with_distinct_reloffs_stay_near_linear() {
+    let n: usize = 10_000;
+    let header_size = 32usize;
+    let seg_cmd_size = 72usize + n * 80usize;
+    let sym_cmd_size = 24usize;
+    let sizeofcmds = seg_cmd_size + sym_cmd_size;
+    let data_base = header_size + sizeofcmds;
+    let rel_base = data_base + n * 4;
+    let symoff = rel_base + n * 8;
+    let strtab = b"\0_callee\0";
+    let stroff = symoff + 16;
+
+    let mut b = Vec::with_capacity(stroff + strtab.len());
+    b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+    b.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+
+    b.extend_from_slice(&0x19u32.to_le_bytes());
+    b.extend_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+    push_fixed16(&mut b, "__TEXT");
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&((n * 4) as u64).to_le_bytes());
+    b.extend_from_slice(&(data_base as u64).to_le_bytes());
+    b.extend_from_slice(&((n * 4) as u64).to_le_bytes());
+    b.extend_from_slice(&7u32.to_le_bytes());
+    b.extend_from_slice(&7u32.to_le_bytes());
+    b.extend_from_slice(&(n as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+
+    for i in 0..n {
+        push_fixed16(&mut b, "__text");
+        push_fixed16(&mut b, "__TEXT");
+        b.extend_from_slice(&((i * 4) as u64).to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&((data_base + i * 4) as u32).to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&((rel_base + i * 8) as u32).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0x8000_0400u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    b.extend_from_slice(&0x2u32.to_le_bytes());
+    b.extend_from_slice(&(sym_cmd_size as u32).to_le_bytes());
+    b.extend_from_slice(&(symoff as u32).to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(stroff as u32).to_le_bytes());
+    b.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+
+    for _ in 0..n {
+        b.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // bl +0
+    }
+    for _ in 0..n {
+        // r_address=0, r_symbolnum=0, r_pcrel=1, r_length=2, r_extern=1, r_type=2
+        b.extend_from_slice(&0u32.to_le_bytes());
+        let info = (1u32 << 24) | (2u32 << 25) | (1u32 << 27) | (2u32 << 28);
+        b.extend_from_slice(&info.to_le_bytes());
+    }
+    push_nlist64(&mut b, 1, 0x0f, 1, 0);
+    b.extend_from_slice(strtab);
+
+    let start = std::time::Instant::now();
+    let obj = load(&b, &LoadOptions::default()).expect("load 10k-section MH_OBJECT");
+    let elapsed = start.elapsed();
+    assert_eq!(
+        obj.metadata
+            .get("macho.relocations.applied")
+            .map(String::as_str),
+        Some("10000")
+    );
+    assert!(obj.warnings.is_empty(), "warnings={:?}", obj.warnings);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "10k-section reloc pass took {elapsed:?} (expected sub-500ms, not O(S^2))"
+    );
 }
