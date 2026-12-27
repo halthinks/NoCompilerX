@@ -84,7 +84,7 @@ pub fn load(data: &[u8], opts: &LoadOptions) -> Result<Object> {
     if matches!(head, FAT_MAGIC | FAT_MAGIC_64) {
         return load_fat(data, opts, head == FAT_MAGIC_64);
     }
-    load_thin(data, opts, 0)
+    load_thin(data, opts, 0, data.len() as u64)
 }
 
 /// Pick a slice out of a fat file and load it.
@@ -99,32 +99,60 @@ fn load_fat(data: &[u8], opts: &LoadOptions, wide: bool) -> Result<Object> {
     opts.caps.check("fat slices", count as u64, 64)?;
 
     let step = if wide { 32 } else { 20 };
-    let mut first: Option<u64> = None;
+    let mut first: Option<(u64, u64)> = None;
     for i in 0..count as u64 {
         let mut a = r.slice_at("fat_arch", 8 + i * step, step)?;
         let cputype = a.u32("cputype")? as i32;
         let _sub = a.u32("cpusubtype")?;
         let offset = a.uword("offset", wide)?;
-        let _size = a.uword("size", wide)?;
+        let size = a.uword("size", wide)?;
         let arch = cpu_to_arch(cputype);
         if first.is_none() {
-            first = Some(offset);
+            first = Some((offset, size));
         }
         if opts.arch.as_ref().is_some_and(|want| *want == arch) {
-            return load_thin(data, opts, offset);
+            return load_fat_slice(data, opts, offset, size);
         }
     }
-    let at = first.ok_or(Error::BadField {
+    let (at, size) = first.ok_or(Error::BadField {
         field: "nfat_arch",
         value: 0,
         reason: "means the file contains no slices at all",
     })?;
-    let mut obj = load_thin(data, opts, at)?;
+    let mut obj = load_fat_slice(data, opts, at, size)?;
     if count > 1 {
         obj.metadata.insert(
             "macho.fat".into(),
             format!("{count} slices; loaded the first, pass --arch to choose"),
         );
+    }
+    Ok(obj)
+}
+
+fn load_fat_slice(data: &[u8], opts: &LoadOptions, offset: u64, size: u64) -> Result<Object> {
+    let raw_end = offset.checked_add(size).ok_or(Error::BadField {
+        field: "fat_arch size",
+        value: size,
+        reason: "overflows past the end of the file",
+    })?;
+    let file_len = data.len() as u64;
+    if offset > file_len {
+        return Err(Error::BadField {
+            field: "fat_arch offset",
+            value: offset,
+            reason: "starts past the end of the file",
+        });
+    }
+    let slice_end = raw_end.min(file_len);
+    let mut obj = load_thin(
+        &data[..slice_end as usize],
+        opts,
+        offset,
+        slice_end - offset,
+    )?;
+    if raw_end > file_len {
+        obj.warnings
+            .push("fat slice extends past the end of the file".into());
     }
     Ok(obj)
 }
@@ -150,8 +178,8 @@ fn file_type_name(t: u32) -> &'static str {
     }
 }
 
-/// Parse one thin Mach-O, starting at `base` in the file.
-fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
+/// Parse one thin Mach-O, starting at `base` in the file within `slice_size` bytes.
+fn load_thin(data: &[u8], opts: &LoadOptions, base: u64, slice_size: u64) -> Result<Object> {
     let caps = &opts.caps;
     let mut warnings = Vec::new();
 
@@ -172,7 +200,12 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
 
     let r = Reader::new(data, endian);
     let mut h = r;
-    h.seek("mach_header", base + 4)?;
+    let hdr_body = base.checked_add(4).ok_or(Error::BadField {
+        field: "mach_header offset",
+        value: base,
+        reason: "overflows u64",
+    })?;
+    h.seek("mach_header", hdr_body)?;
     let cputype = h.u32("cputype")? as i32;
     let _cpusubtype = h.u32("cpusubtype")?;
     let filetype = h.u32("filetype")?;
@@ -208,7 +241,13 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
     let mut next_free = opts.base.map(|b| b.get()).unwrap_or(0x1_0000_0000);
 
     let mut at = cmds_at;
-    let end = cmds_at + sizeofcmds as u64;
+    let end = match cmds_at.checked_add(sizeofcmds as u64) {
+        Some(e) => e,
+        None => {
+            warnings.push("load command table size overflows".into());
+            r.len() as u64
+        }
+    };
     for _ in 0..ncmds {
         if at >= end {
             break;
@@ -226,7 +265,11 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
         let Ok(body) = r.slice_at("load command body", at, size) else {
             break;
         };
-        at += size;
+        let Some(next_at) = at.checked_add(size) else {
+            warnings.push("load command offset overflows".into());
+            break;
+        };
+        at = next_at;
 
         match cmd {
             LC_SEGMENT | LC_SEGMENT_64 => {
@@ -248,24 +291,36 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                 // __PAGEZERO and __LINKEDIT appear.
                 if nsects == 0 && filesize > 0 && !relocatable {
                     if let Some(range) = AddrRange::sized(Addr(vmaddr), filesize) {
-                        let body = r
-                            .bytes_at("segment body", base + fileoff, filesize)
-                            .map(|b| b.to_vec())
-                            .unwrap_or_default();
-                        memory.add(Segment::new(
-                            range,
-                            prot(initprot),
-                            name.clone(),
-                            base + fileoff,
-                            body,
-                        )?);
+                        match base.checked_add(fileoff) {
+                            Some(seg_off) => {
+                                let body = r
+                                    .bytes_at("segment body", seg_off, filesize)
+                                    .map(|b| b.to_vec())
+                                    .unwrap_or_default();
+                                memory.add(Segment::new(
+                                    range,
+                                    prot(initprot),
+                                    name.clone(),
+                                    seg_off,
+                                    body,
+                                )?);
+                            }
+                            None => {
+                                warnings.push(format!(
+                                    "segment {name} file offset {fileoff:#x} overflows"
+                                ));
+                            }
+                        }
                     }
                 }
 
                 caps.check("sections", nsects as u64, caps.sections)?;
-                for _ in 0..nsects {
+                for idx in 0..nsects {
                     let sect_size = if seg_wide { 80 } else { 68 };
                     let Ok(mut sec) = s.slice_at("section", s.pos(), sect_size) else {
+                        warnings.push(format!("segment {name} section table is truncated"));
+                        raw_sections
+                            .extend(std::iter::repeat_with(|| None).take((nsects - idx) as usize));
                         break;
                     };
                     s.skip("section", sect_size)?;
@@ -311,6 +366,11 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                         raw_sections.push(None);
                         continue;
                     };
+                    let Some(sec_file_offset) = base.checked_add(offset) else {
+                        warnings.push(format!("section {full} file offset {offset:#x} overflows"));
+                        raw_sections.push(None);
+                        continue;
+                    };
                     let file_size = if zerofill { 0 } else { size };
                     let body = if zerofill {
                         Vec::new()
@@ -320,7 +380,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                         // the declared size holding nothing, and a caller that
                         // trusts `file_size` gets a wrong answer with no
                         // signal. The ELF loader already warns at this point.
-                        match r.bytes_at("section body", base + offset, file_size) {
+                        match r.bytes_at("section body", sec_file_offset, file_size) {
                             Ok(b) => b.to_vec(),
                             Err(e) => {
                                 warnings.push(format!("section {full}: {e}"));
@@ -338,7 +398,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                             range,
                             perms,
                             full.clone(),
-                            base + offset,
+                            sec_file_offset,
                             body,
                         )?);
                     }
@@ -349,7 +409,7 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                     sections.push(Section {
                         name: full,
                         range,
-                        file_offset: base + offset,
+                        file_offset: sec_file_offset,
                         file_size,
                         exec,
                         write: !relocatable && prot(initprot).write,
@@ -423,12 +483,13 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
         metadata.insert("macho.dylibs".into(), dylibs.join(", "));
     }
 
-    // LC_MAIN's offset and LC_FUNCTION_STARTS deltas are relative to the
-    // `__TEXT` segment vmaddr (file offset 0), not the `__TEXT,__text` section.
+    // LC_MAIN's entryoff is a file offset inside `__TEXT`, so its virtual
+    // address is `vmaddr + (entryoff - fileoff)`. LC_FUNCTION_STARTS deltas
+    // are relative to `__TEXT` vmaddr.
     let seg_base = text_seg_start;
     let entry = main_entryoff.and_then(|off| match seg_base {
         Some(base_addr) => {
-            if let Some((fileoff, filesize)) = text_seg_file_range {
+            let rel = if let Some((fileoff, filesize)) = text_seg_file_range {
                 let Some(end) = fileoff.checked_add(filesize) else {
                     warnings.push(format!(
                         "__TEXT file range {fileoff:#x} + {filesize:#x} overflows for LC_MAIN"
@@ -441,8 +502,15 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
                     ));
                     return None;
                 }
+                off - fileoff
+            } else {
+                off
+            };
+            let res = base_addr.checked_add(rel);
+            if res.is_none() {
+                warnings.push(format!("LC_MAIN entryoff {off:#x} overflows __TEXT vmaddr"));
             }
-            base_addr.checked_add(off)
+            res
         }
         None => {
             warnings.push("LC_MAIN with no __TEXT segment to measure from".into());
@@ -491,9 +559,9 @@ fn load_thin(data: &[u8], opts: &LoadOptions, base: u64) -> Result<Object> {
     if relocatable {
         apply_code_relocations(
             &r,
-            base,
+            (base, slice_size),
             wide,
-            symtab.map(|(symoff, nsyms, _, _)| (symoff, nsyms)),
+            symtab,
             &raw_sections,
             &mut obj,
             caps,
@@ -555,6 +623,9 @@ fn reloc_section_addr(
     let slot = raw_sections.get(nsect.checked_sub(1)? as usize)?.as_ref()?;
     let sec = sections.get(slot.obj_idx)?;
     let offset = value.checked_sub(slot.orig_addr)?;
+    if offset > sec.range.len() {
+        return None;
+    }
     sec.range.start().get().checked_add(offset)
 }
 
@@ -581,14 +652,26 @@ fn read_symbols(
             .push(format!("{nsyms} symbols exceeds the cap; skipped"));
         return;
     }
-    let Ok(strings) = r.slice_at("string table", base + stroff as u64, strsize as u64) else {
+    let Some(str_base) = base.checked_add(stroff as u64) else {
+        obj.warnings.push("string table offset overflows".into());
+        return;
+    };
+    let Ok(strings) = r.slice_at("string table", str_base, strsize as u64) else {
         obj.warnings.push("string table is not readable".into());
+        return;
+    };
+    let Some(sym_base) = base.checked_add(symoff as u64) else {
+        obj.warnings.push("symbol table offset overflows".into());
         return;
     };
     let step = if wide { 16 } else { 12 };
 
     for i in 0..nsyms as u64 {
-        let Ok(mut s) = r.slice_at("nlist", base + symoff as u64 + i * step, step) else {
+        let Some(entry_off) = i.checked_mul(step).and_then(|d| sym_base.checked_add(d)) else {
+            obj.warnings.push("symbol table offset overflows".into());
+            break;
+        };
+        let Ok(mut s) = r.slice_at("nlist", entry_off, step) else {
             break;
         };
         let (Ok(strx), Ok(ntype), Ok(nsect), Ok(_desc)) = (
@@ -620,17 +703,23 @@ fn read_symbols(
         let external = ntype & N_EXT != 0;
         let undefined = kind_bits == N_UNDF;
 
-        let addr = if undefined {
-            Addr::ZERO
-        } else if relocatable && nsect > 0 {
-            reloc_section_addr(nsect, value, &obj.sections, raw_sections)
-                .map(Addr)
-                .unwrap_or(Addr::ZERO)
+        let (addr, invalid_sec_addr) = if undefined {
+            (Addr::ZERO, false)
+        } else if relocatable && kind_bits == N_SECT && nsect > 0 {
+            match reloc_section_addr(nsect, value, &obj.sections, raw_sections) {
+                Some(a) => (Addr(a), false),
+                None => {
+                    obj.warnings.push(format!(
+                        "symbol {clean} value {value:#x} is outside section {nsect}"
+                    ));
+                    (Addr::ZERO, true)
+                }
+            }
         } else {
-            Addr(value)
+            (Addr(value), false)
         };
 
-        let in_code = addr != Addr::ZERO && obj.memory.is_executable(addr);
+        let in_code = !invalid_sec_addr && addr != Addr::ZERO && obj.memory.is_executable(addr);
         let kind = if undefined {
             SymbolKind::Undefined
         } else if in_code {
@@ -645,7 +734,7 @@ fn read_symbols(
                 library: None,
                 thunk: None,
             });
-        } else if external && kind_bits == N_SECT {
+        } else if external && kind_bits == N_SECT && !invalid_sec_addr {
             exports.push(Export {
                 name: clean.clone(),
                 addr,
@@ -702,7 +791,12 @@ fn read_function_starts(
             .push("LC_FUNCTION_STARTS with no __TEXT to measure from".into());
         return;
     };
-    let Ok(mut d) = r.slice_at("function starts", base + off, size) else {
+    let Some(fs_off) = base.checked_add(off) else {
+        obj.warnings
+            .push("LC_FUNCTION_STARTS offset overflows".into());
+        return;
+    };
+    let Ok(mut d) = r.slice_at("function starts", fs_off, size) else {
         return;
     };
     let mut at = start.get();
@@ -779,23 +873,31 @@ fn nlist_addr(
 /// rather than given guessed addresses.
 fn apply_code_relocations(
     r: &Reader<'_>,
-    base: u64,
+    slice: (u64, u64),
     wide: bool,
-    symtab: Option<(u32, u32)>,
+    symtab: Option<(u32, u32, u32, u32)>,
     raw_sections: &[Option<SectionSlot>],
     obj: &mut Object,
     caps: &Caps,
 ) {
+    let (base, slice_size) = slice;
     let mut applied: u64 = 0;
     let mut unresolved: u64 = 0;
     let mut unhandled: BTreeMap<u8, u64> = BTreeMap::new();
     let mut seen: u64 = 0;
     let mut patches: Vec<(Addr, Vec<u8>)> = Vec::new();
     let sections_snap = obj.sections.clone();
-    let file_end = r.len() as u64;
+    let file_end = base
+        .checked_add(slice_size)
+        .map(|end| end.min(r.len() as u64))
+        .unwrap_or(r.len() as u64);
+    let symtab_pair = symtab.map(|(symoff, nsyms, _, _)| (symoff, nsyms));
     let symoff_abs = symtab
-        .filter(|&(_, nsyms)| nsyms > 0)
-        .and_then(|(symoff, _)| base.checked_add(symoff as u64));
+        .filter(|&(_, nsyms, _, _)| nsyms > 0)
+        .and_then(|(symoff, _, _, _)| base.checked_add(symoff as u64));
+    let stroff_abs = symtab
+        .filter(|&(_, _, _, strsize)| strsize > 0)
+        .and_then(|(_, _, stroff, _)| base.checked_add(stroff as u64));
 
     for (slot_idx, slot) in raw_sections.iter().enumerate() {
         let Some(slot) = slot.as_ref() else {
@@ -817,10 +919,16 @@ fn apply_code_relocations(
         };
         let mut table_end_limit = file_end;
         if let Some(sym_start) = symoff_abs {
-            if sym_start > table_base {
+            if sym_start >= table_base {
                 table_end_limit = table_end_limit.min(sym_start);
             }
         }
+        if let Some(str_start) = stroff_abs {
+            if str_start >= table_base {
+                table_end_limit = table_end_limit.min(str_start);
+            }
+        }
+        let mut shared_table = false;
         for (other_idx, other) in raw_sections.iter().enumerate() {
             if other_idx == slot_idx {
                 continue;
@@ -832,10 +940,25 @@ fn apply_code_relocations(
                 continue;
             }
             if let Some(other_base) = base.checked_add(other.reloff as u64) {
+                if other_base == table_base {
+                    let other_name = sections_snap
+                        .get(other.obj_idx)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("another section");
+                    obj.warnings.push(format!(
+                        "{} relocation table at {reloff:#x} shares its offset with {other_name}; ignored",
+                        sec.name
+                    ));
+                    shared_table = true;
+                    break;
+                }
                 if other_base > table_base {
                     table_end_limit = table_end_limit.min(other_base);
                 }
             }
+        }
+        if shared_table {
+            continue;
         }
         let avail_entries = table_end_limit.saturating_sub(table_base) / 8;
         let readable = (nreloc as u64).min(avail_entries);
@@ -860,7 +983,7 @@ fn apply_code_relocations(
 
         for i in 0..count {
             seen += 1;
-            let Some(off) = table_base.checked_add(i * 8) else {
+            let Some(off) = i.checked_mul(8).and_then(|d| table_base.checked_add(d)) else {
                 obj.warnings.push(format!(
                     "{} relocation table offset overflows at entry {i}; the rest are ignored",
                     sec.name
@@ -903,10 +1026,8 @@ fn apply_code_relocations(
                 ),
             };
             if obj.arch == Arch::AArch64 && r_type == ARM64_RELOC_ADDEND {
-                if let Some((prev_addr, _)) = pending_addend.take() {
-                    if prev_addr != raw_addr {
-                        unresolved += 1;
-                    }
+                if pending_addend.take().is_some() {
+                    unresolved += 1;
                 }
                 if !r_extern && !r_pcrel && r_length == 2 {
                     // 24-bit signed addend applied to the immediately following
@@ -961,7 +1082,7 @@ fn apply_code_relocations(
                         r,
                         base,
                         wide,
-                        symtab,
+                        symtab_pair,
                         r_symbolnum,
                         &sections_snap,
                         raw_sections,
@@ -986,11 +1107,27 @@ fn apply_code_relocations(
                     ));
                 }
                 (Arch::X86_64, X86_64_RELOC_BRANCH) if r_pcrel && r_length == 2 && r_extern => {
+                    // Only patch direct `call rel32` (0xe8), `jmp rel32` (0xe9),
+                    // and `jcc rel32` (0x0f 0x80..=0x8f) displacements.
+                    let is_branch_opcode = (rel_off >= 1
+                        && place
+                            .checked_sub(1)
+                            .and_then(|p| obj.memory.slice(Addr(p), 1))
+                            .is_some_and(|b| matches!(b, [0xe8] | [0xe9])))
+                        || (rel_off >= 2
+                            && place
+                                .checked_sub(2)
+                                .and_then(|p| obj.memory.slice(Addr(p), 2))
+                                .is_some_and(|b| b[0] == 0x0f && (0x80..=0x8f).contains(&b[1])));
+                    if !is_branch_opcode {
+                        unresolved += 1;
+                        continue;
+                    }
                     let Some(sym_addr) = nlist_addr(
                         r,
                         base,
                         wide,
-                        symtab,
+                        symtab_pair,
                         r_symbolnum,
                         &sections_snap,
                         raw_sections,
