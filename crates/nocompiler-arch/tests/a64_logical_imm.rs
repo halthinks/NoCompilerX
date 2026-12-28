@@ -19,8 +19,18 @@ use nocompiler_arch::aarch64;
 use nocompiler_core::Addr;
 
 fn llvm_mc() -> Option<&'static str> {
-    ["llvm-mc-18", "llvm-mc"]
-        .into_iter()
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "llvm-mc-18",
+            "llvm-mc",
+            "/opt/homebrew/opt/llvm/bin/llvm-mc",
+        ]
+    } else {
+        &["llvm-mc-18", "llvm-mc"]
+    };
+    candidates
+        .iter()
+        .copied()
         .find(|c| Command::new(c).arg("--version").output().is_ok())
 }
 

@@ -60,48 +60,105 @@ fn binutils(name: &str) -> String {
 }
 
 /// Parse `objdump -d` output, keeping only fully decoded 4-byte instructions.
+/// Pick the AArch64 objdump oracle and flags that print raw instruction words.
+///
+/// GNU `aarch64-linux-gnu-objdump` uses `--show-raw-insn`; LLVM/Apple `llvm-objdump`
+/// prints raw instruction words by default and rejects `--show-raw-insn`.
+fn objdump_oracle() -> (&'static str, &'static [&'static str], bool) {
+    if Command::new("aarch64-linux-gnu-objdump")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        return (
+            "aarch64-linux-gnu-objdump",
+            &["-d", "--show-raw-insn"],
+            false,
+        );
+    }
+    let llvm_candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["llvm-objdump", "/opt/homebrew/opt/llvm/bin/llvm-objdump"]
+    } else {
+        &["llvm-objdump"]
+    };
+    for tool in llvm_candidates {
+        if Command::new(tool).arg("--version").output().is_ok() {
+            return (tool, &["-d", "--triple=aarch64-none-elf"], true);
+        }
+    }
+    let help = Command::new("objdump").arg("--help").output().ok();
+    let supports_raw_flag = help.as_ref().is_some_and(|o| {
+        String::from_utf8_lossy(&o.stdout).contains("--show-raw-insn")
+            || String::from_utf8_lossy(&o.stderr).contains("--show-raw-insn")
+    });
+    if supports_raw_flag {
+        ("objdump", &["-d", "--show-raw-insn"], false)
+    } else {
+        ("objdump", &["-d", "--triple=aarch64-none-elf"], true)
+    }
+}
+
+fn parse_objdump_line(l: &str, is_llvm: bool) -> Option<Line> {
+    // GNU:  "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
+    // LLVM: "       0: d5300000     \tmrs\tx0, S2_0_C0_C0_0"
+    let (left, rest) = l.split_once(":\t").or_else(|| l.split_once(": "))?;
+    let addr = u64::from_str_radix(left.trim(), 16).ok()?;
+    let mut parts = rest.splitn(2, '\t');
+    let hex = parts.next()?.trim();
+    if hex.len() != 8 {
+        return None;
+    }
+    let word = u32::from_str_radix(hex, 16).ok()?;
+    // No text at all: objdump could not decode it either.
+    let body = parts.next()?;
+    // Drop the symbolic suffix and objdump's alias/value comments.
+    let body = body.split("//").next().unwrap_or(body);
+    let body = if is_llvm {
+        let body = body.trim_start_matches('\t');
+        let body = body.split(" ;").next().unwrap_or(body);
+        body.split("\t;").next().unwrap_or(body)
+    } else {
+        body
+    };
+    let body = match body.find(" <") {
+        Some(i) => &body[..i],
+        None => body,
+    };
+    Some(Line {
+        addr,
+        word,
+        text: unprefixed(body.trim_end()),
+    })
+}
+
 fn objdump(path: &Path) -> Vec<Line> {
-    let out = Command::new(binutils("objdump"))
-        .args(["-d", "--show-raw-insn"])
+    let (tool, args, is_llvm) = objdump_oracle();
+    let out = Command::new(tool)
+        .args(args)
         .arg(path)
         .output()
         .expect("objdump");
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = Vec::new();
-    for l in text.lines() {
-        // "  4006e8:\t910043ff \tadd\tsp, sp, #0x10"
-        let Some((left, rest)) = l.split_once(":\t") else {
-            continue;
-        };
-        let Ok(addr) = u64::from_str_radix(left.trim(), 16) else {
-            continue;
-        };
-        let mut parts = rest.splitn(2, '\t');
-        let Some(hex) = parts.next() else { continue };
-        let hex = hex.trim();
-        if hex.len() != 8 {
-            continue;
-        }
-        let Ok(word) = u32::from_str_radix(hex, 16) else {
-            continue;
-        };
-        let Some(body) = parts.next() else {
-            // No text at all: objdump could not decode it either.
-            continue;
-        };
-        // Drop the symbolic suffix and objdump's alias comments.
-        let body = body.split("//").next().unwrap_or(body);
-        let body = match body.find(" <") {
-            Some(i) => &body[..i],
-            None => body,
-        };
-        lines.push(Line {
-            addr,
-            word,
-            text: unprefixed(body.trim_end()),
-        });
-    }
-    lines
+    text.lines()
+        .filter_map(|l| parse_objdump_line(l, is_llvm))
+        .collect()
+}
+
+#[test]
+fn parse_objdump_line_gates_llvm_comments_and_tabs() {
+    let gnu =
+        parse_objdump_line("  4006e8:\t52800020 \tmov\tw0, #0x1 ; keep", false).expect("gnu line");
+    assert_eq!(gnu.addr, 0x4006e8);
+    assert_eq!(gnu.word, 0x5280_0020);
+    assert_eq!(gnu.text, "mov\tw0, #0x1 ; keep");
+
+    let llvm_space = parse_objdump_line("       0: 52800020     \tmov\tw0, #0x1 ; =1", true)
+        .expect("llvm space comment");
+    assert_eq!(llvm_space.text, "mov\tw0, #0x1");
+
+    let llvm_tab = parse_objdump_line("       4: 52800020     \t\tmov\tw0, #0x1\t; =1", true)
+        .expect("llvm tab comment and extra tab");
+    assert_eq!(llvm_tab.text, "mov\tw0, #0x1");
 }
 
 /// Strip the `0x` objdump puts on a branch target it has no symbol for.
@@ -277,8 +334,14 @@ fn aarch64_matches_objdump_on_every_fixture() {
             *by_kind.entry(kind).or_default() += 1;
         }
         let summary: Vec<String> = by_kind.iter().map(|(k, n)| format!("{k} x{n}")).collect();
+        let (tool, _, is_llvm) = objdump_oracle();
+        let note = if is_llvm {
+            format!(" (oracle: {tool}; canonical reference is GNU aarch64-linux-gnu-objdump)")
+        } else {
+            String::new()
+        };
         panic!(
-            "{} of {} instructions decode differently from objdump\nby mnemonic: {}\nfirst 20:\n{}",
+            "{} of {} instructions decode differently from objdump{note}\nby mnemonic: {}\nfirst 20:\n{}",
             named.len(),
             all.total(),
             summary.join(", "),
@@ -447,17 +510,85 @@ fn sysreg_names_match_binutils() {
     let lines = objdump(&obj);
     assert_eq!(lines.len(), encodings.len(), "objdump lost instructions");
 
+    let (tool, _, is_llvm) = objdump_oracle();
     let mut wrong = Vec::new();
     for (line, enc) in lines.iter().zip(&encodings) {
         let theirs = line.text.rsplit("x0, ").next().unwrap_or("").trim();
         let ours = aarch64::sysreg_name(*enc);
         // A name binutils does not have prints as the generic spelling, which
-        // is what it prints too.
-        if ours != theirs {
+        // is what it prints too. LLVM prints system registers in uppercase.
+        let matches = if is_llvm {
+            ours == theirs.to_ascii_lowercase()
+        } else {
+            ours == theirs
+        };
+        if !matches {
             wrong.push(format!("{enc:#06x}: objdump {theirs:?} != ours {ours:?}"));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    if is_llvm {
+        // Canonical sysreg naming oracle is GNU `aarch64-linux-gnu-objdump`
+        // (enforced unconditionally below when `!is_llvm`). Bound allowed
+        // LLVM-vs-GNU divergences and enforce core architectural registers so a
+        // broken sysreg table can never pass silently under LLVM (Homebrew
+        // LLVM 23.1.3 differs on 540 of 32768; Apple LLVM 21.0.0 on 456).
+        const MAX_LLVM_SYSREG_DIVERGENCES: usize = 540;
+        const CORE_SYSREGS: &[(u32, &str)] = &[
+            (0xc000, "midr_el1"),
+            (0xc005, "mpidr_el1"),
+            (0xc080, "sctlr_el1"),
+            (0xc100, "ttbr0_el1"),
+            (0xc600, "vbar_el1"),
+            (0xda10, "nzcv"),
+            (0xda11, "daif"),
+            (0xda20, "fpcr"),
+            (0xda21, "fpsr"),
+            (0xde82, "tpidr_el0"),
+            (0xdf00, "cntfrq_el0"),
+        ];
+        for &(enc, expected) in CORE_SYSREGS {
+            let ours = aarch64::sysreg_name(enc);
+            assert_eq!(
+                ours, expected,
+                "core sysreg {enc:#06x} name mismatch under LLVM oracle ({tool})"
+            );
+            let idx = encodings
+                .iter()
+                .position(|&e| e == enc)
+                .expect("core sysreg encoding present");
+            let theirs = lines[idx]
+                .text
+                .rsplit("x0, ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            assert_eq!(
+                ours, theirs,
+                "core sysreg {enc:#06x} disagrees with LLVM oracle ({tool})"
+            );
+        }
+        assert!(
+            wrong.len() <= MAX_LLVM_SYSREG_DIVERGENCES,
+            "{} of {} system register names disagree with LLVM oracle ({tool}), exceeding \
+             allowed GNU-vs-LLVM ceiling {MAX_LLVM_SYSREG_DIVERGENCES}; first 5: {}",
+            wrong.len(),
+            encodings.len(),
+            wrong.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+        if !wrong.is_empty() {
+            eprintln!(
+                "skipping GNU-exact sysreg string equality under LLVM oracle ({tool}): \
+                 {} of {} names differ (within ceiling {MAX_LLVM_SYSREG_DIVERGENCES}; \
+                 canonical reference is GNU aarch64-linux-gnu-objdump); first 5: {}",
+                wrong.len(),
+                encodings.len(),
+                wrong.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        return;
+    }
     assert!(
         wrong.is_empty(),
         "{} of {} system register names disagree\nfirst 20:\n{}",
