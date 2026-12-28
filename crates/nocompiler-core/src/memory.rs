@@ -98,7 +98,10 @@ impl Segment {
         let Ok(offset) = usize::try_from(offset) else {
             return false;
         };
-        let Some(slot) = self.data.get_mut(offset..offset + bytes.len()) else {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return false;
+        };
+        let Some(slot) = self.data.get_mut(offset..end) else {
             return false;
         };
         slot.copy_from_slice(bytes);
@@ -214,8 +217,12 @@ impl MemoryMap {
     /// Overwrite bytes wherever they are mapped, for a relocation the loader
     /// has to apply itself.
     pub fn patch(&mut self, at: Addr, bytes: &[u8]) -> bool {
-        self.segments
+        // Match `segment_at`: candidates all start at or before `at`, so scan
+        // back from the partition point to patch the segment lookups observe.
+        let end = self.segments.partition_point(|s| s.range.start() <= at);
+        self.segments[..end]
             .iter_mut()
+            .rev()
             .find(|s| s.range.contains(at))
             .is_some_and(|s| s.patch(at, bytes))
     }
@@ -428,5 +435,81 @@ mod tests {
         ));
         assert_eq!(m.read_ptr(Addr(0x1000), 4, true).unwrap(), 0x1234_5678);
         assert_eq!(m.read_ptr(Addr(0x1000), 4, false).unwrap(), 0x7856_3412);
+    }
+
+    #[test]
+    fn patch_matches_segment_at_for_overlaps_bounds_and_zero_tail() {
+        let mut m = MemoryMap::new();
+        m.add(seg(0x1000, 0x20, &[0x11; 0x20], Perms::RW, "base"));
+        m.add(seg(0x1010, 0x20, &[0x22; 0x10], Perms::RW, "top"));
+        m.add(seg(0x2000, 0x20, &[0x33; 0x20], Perms::RW, "eq_first"));
+        m.add(Segment::zeroed(
+            AddrRange::sized(Addr(0x2000), 0x10).unwrap(),
+            Perms::RW,
+            "eq_top_bss",
+        ));
+
+        // Non-overlapping region of `base` patches normally.
+        assert!(m.patch(Addr(0x1004), &[0xaa, 0xbb]));
+        assert_eq!(m.read(Addr(0x1004), 2).unwrap(), vec![0xaa, 0xbb]);
+
+        // Overlapping region patches `top` (what `segment_at` returns), leaving `base` intact.
+        assert_eq!(m.segment_at(Addr(0x1012)).unwrap().name, "top");
+        assert!(m.patch(Addr(0x1012), &[0xcc, 0xdd]));
+        assert_eq!(m.read(Addr(0x1012), 2).unwrap(), vec![0xcc, 0xdd]);
+        assert_eq!(
+            m.segments()[0].read(Addr(0x1012), 2).unwrap(),
+            vec![0x11, 0x11]
+        );
+
+        // Crossing past `top`'s file-backed tail fails without mutating either segment.
+        assert!(!m.patch(Addr(0x101e), &[0xee, 0xff, 0x99]));
+        assert_eq!(m.read(Addr(0x101e), 3).unwrap(), vec![0x22, 0x22, 0x00]);
+        assert_eq!(
+            m.segments()[0].read(Addr(0x101e), 2).unwrap(),
+            vec![0x11, 0x11]
+        );
+
+        // Equal-start zeroed `eq_top_bss` shadows `eq_first` and rejects writes without falling through.
+        assert_eq!(m.segment_at(Addr(0x2000)).unwrap().name, "eq_top_bss");
+        assert!(!m.patch(Addr(0x2000), &[0x55]));
+        assert_eq!(m.read(Addr(0x2000), 1).unwrap(), vec![0x00]);
+        assert_eq!(m.segments()[2].read(Addr(0x2000), 1).unwrap(), vec![0x33]);
+
+        // Unmapped gaps and addresses past the last segment return false.
+        assert!(!m.patch(Addr(0x0fff), &[0x01]));
+        assert!(!m.patch(Addr(0x1800), &[0x01]));
+        assert!(!m.patch(Addr(0x3000), &[0x01]));
+    }
+
+    #[test]
+    fn patch_many_segments_stays_correct_and_near_linear() {
+        const COUNT: usize = 10_000;
+        let mut m = MemoryMap::new();
+        for i in 0..COUNT {
+            let start = 0x1_0000 + (i as u64) * 0x20;
+            m.add(seg(start, 0x10, &[0x00; 0x10], Perms::RW, "s"));
+        }
+        // Patch in reverse order with a per-segment byte pattern to defeat cursor shortcuts.
+        let t0 = std::time::Instant::now();
+        for i in (0..COUNT).rev() {
+            let start = 0x1_0000 + (i as u64) * 0x20;
+            let val = (i as u32).to_le_bytes();
+            assert!(m.patch(Addr(start + 4), &val));
+        }
+        let elapsed = t0.elapsed();
+        for i in 0..COUNT {
+            let start = 0x1_0000 + (i as u64) * 0x20;
+            assert_eq!(
+                m.read(Addr(start + 4), 4).unwrap(),
+                (i as u32).to_le_bytes()
+            );
+            assert!(!m.patch(Addr(start + 0x10), &[0xff]));
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "patching {COUNT} segments took {elapsed:?} (expected near-linear, not O(S^2))"
+        );
+        eprintln!("MemoryMap::patch({COUNT} segments, reversed): {elapsed:?}");
     }
 }
